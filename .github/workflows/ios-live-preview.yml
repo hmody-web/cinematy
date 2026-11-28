@@ -1,0 +1,368 @@
+name: Live iPhone Simulator (Builder Mobile)
+run-name: "Live iPhone Preview #${{ github.run_number }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_path:
+        description: Project folder relative to the repository root
+        required: false
+        default: .
+        type: string
+      scheme:
+        description: Xcode scheme (empty = automatic)
+        required: false
+        default: ""
+        type: string
+      minutes:
+        description: How many minutes the live session stays open
+        required: false
+        default: "30"
+        type: string
+      device:
+        description: "fast = small iPhone SE screen (smoother stream), best = iPhone Pro"
+        required: false
+        default: fast
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-live-preview
+  cancel-in-progress: true
+
+jobs:
+  live:
+    name: Interactive iPhone simulator
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Boot the simulator and download tools in parallel
+        id: prep
+        shell: bash
+        env:
+          DEVICE_PROFILE: ${{ inputs.device }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          echo "CPU cores: $(sysctl -n hw.ncpu)  Memory: $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
+
+          DEVICE_ID=$(python3 - <<'PY'
+          import json, os, subprocess
+
+          def sh(*args):
+              return subprocess.run(args, capture_output=True, text=True)
+
+          fast = os.environ.get("DEVICE_PROFILE", "fast") == "fast"
+          devices = json.loads(sh("xcrun", "simctl", "list", "devices", "available", "-j").stdout)["devices"]
+          runtimes = json.loads(sh("xcrun", "simctl", "list", "runtimes", "-j").stdout)["runtimes"]
+          ios = [r for r in runtimes if r.get("isAvailable") and str(r.get("name", "")).startswith("iOS")]
+
+          def version(runtime):
+              return tuple(int(x) for x in str(runtime.get("version", "0")).split(".") if x.isdigit())
+
+          ios.sort(key=version)
+
+          if fast and ios:
+              # A small screen (iPhone SE: 750x1334) means about a third of the pixels to stream.
+              types = json.loads(sh("xcrun", "simctl", "list", "devicetypes", "-j").stdout)["devicetypes"]
+              wanted = []
+              for prefix in ("iPhone SE (3rd", "iPhone 11", "iPhone 16e"):
+                  wanted += [t for t in types if t["name"].startswith(prefix)]
+              for device_type in wanted:
+                  result = sh("xcrun", "simctl", "create", "Live Preview", device_type["identifier"], ios[-1]["identifier"])
+                  if result.returncode == 0 and result.stdout.strip():
+                      print(result.stdout.strip())
+                      raise SystemExit(0)
+
+          best = None
+          for runtime in sorted(devices.keys(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              phones = [d for d in devices[runtime] if d.get("isAvailable") and d["name"].startswith("iPhone")]
+              if not phones:
+                  continue
+              pro = [d for d in phones if d["name"].endswith("Pro")]
+              best = pro[0] if pro else phones[0]
+              break
+          print(best["udid"] if best else "")
+          PY
+          )
+
+          if [[ -z "$DEVICE_ID" ]]; then
+            echo "::error::No available iPhone simulator on this runner"
+            exit 1
+          fi
+          echo "device_id=$DEVICE_ID" >> "$GITHUB_OUTPUT"
+          xcrun simctl list devices | grep "$DEVICE_ID" || true
+
+          # start booting; the build step waits for it before installing
+          xcrun simctl boot "$DEVICE_ID" || true
+
+          # light downloads in the background (the stream starts only AFTER the app is installed,
+          # because the stream and the Xcode build together overload these 3-core machines)
+          nohup bash -c '
+            curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz \
+              | tar -xz -C "$RUNNER_TEMP" cloudflared \
+              || { brew install cloudflared && cp "$(command -v cloudflared)" "$RUNNER_TEMP/cloudflared"; }
+            chmod +x "$RUNNER_TEMP/cloudflared" || true
+            echo done > "$RUNNER_TEMP/cf.done"
+          ' > "$RUNNER_TEMP/cf.log" 2>&1 &
+
+          nohup bash -c '
+            mkdir -p "$RUNNER_TEMP/ss"
+            npm install --prefix "$RUNNER_TEMP/ss" --no-audit --no-fund serve-sim@latest
+            echo done > "$RUNNER_TEMP/ss.done"
+          ' > "$RUNNER_TEMP/ss.log" 2>&1 &
+
+          if find . -maxdepth 3 -name 'project.yml' -not -path '*/node_modules/*' | grep -q .; then
+            nohup bash -c 'brew install xcodegen; echo done > "$RUNNER_TEMP/xg.done"' \
+              > "$RUNNER_TEMP/xg.log" 2>&1 &
+          else
+            echo done > "$RUNNER_TEMP/xg.done"
+          fi
+
+      - name: Build the app and install it in the simulator
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ inputs.project_path }}
+          REQUESTED_SCHEME: ${{ inputs.scheme }}
+          DEVICE_ID: ${{ steps.prep.outputs.device_id }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${PROJECT_PATH// }" ]]; then PROJECT_PATH="."; fi
+          ROOT="$GITHUB_WORKSPACE/$PROJECT_PATH"
+          if [[ ! -d "$ROOT" ]]; then
+            echo "::error::Project directory not found: $PROJECT_PATH"
+            exit 1
+          fi
+
+          find_project() {
+            find "$1" -maxdepth 5 -name '*.xcodeproj' \
+              -not -path '*/Pods/*' -not -path '*/node_modules/*' \
+              -not -path '*/.build/*' -not -path '*/build/*' -not -path '*/DerivedData/*' \
+              -print 2>/dev/null | sort | head -1 || true
+          }
+
+          SEARCH="$ROOT"
+          if [[ -d "$ROOT/ios" ]]; then SEARCH="$ROOT/ios"; fi
+
+          APP_PROJECT=$(find_project "$SEARCH")
+
+          if [[ -z "$APP_PROJECT" ]]; then
+            YML=$(find "$ROOT" -maxdepth 3 -name 'project.yml' -not -path '*/node_modules/*' -print 2>/dev/null | head -1 || true)
+            if [[ -n "$YML" ]]; then
+              echo "XcodeGen spec found: $YML"
+              for _ in $(seq 1 90); do [[ -f "$RUNNER_TEMP/xg.done" ]] && break; sleep 2; done
+              command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+              (cd "$(dirname "$YML")" && xcodegen generate)
+              APP_PROJECT=$(find_project "$ROOT")
+            fi
+          fi
+
+          if [[ -z "$APP_PROJECT" ]]; then
+            echo "::error::No Xcode project found in '$PROJECT_PATH'. The live simulator needs an iOS app project (.xcodeproj or XcodeGen project.yml)."
+            exit 1
+          fi
+
+          IOS_DIR="$(dirname "$APP_PROJECT")"
+          echo "Detected project: $APP_PROJECT"
+
+          KIND="project"
+          CONTAINER="$APP_PROJECT"
+
+          if [[ -f "$IOS_DIR/Podfile" ]]; then
+            command -v pod >/dev/null 2>&1 || sudo gem install cocoapods
+            pod install --project-directory="$IOS_DIR"
+          fi
+
+          WS=$(find "$IOS_DIR" -maxdepth 1 -name '*.xcworkspace' -print -quit 2>/dev/null || true)
+          if [[ -n "$WS" ]]; then
+            KIND="workspace"
+            CONTAINER="$WS"
+          fi
+
+          SCHEMES=$(xcodebuild -list -json "-$KIND" "$CONTAINER" | jq -r '(.workspace.schemes // .project.schemes // [])[]')
+          SCHEME=""
+          REQUESTED="$(echo "$REQUESTED_SCHEME" | xargs || true)"
+          if [[ -n "$REQUESTED" ]] && grep -Fxq "$REQUESTED" <<<"$SCHEMES"; then SCHEME="$REQUESTED"; fi
+          if [[ -z "$SCHEME" ]]; then SCHEME=$(grep -v '^Pods' <<<"$SCHEMES" | head -1 || true); fi
+          if [[ -z "$SCHEME" ]]; then
+            echo "::error::No Xcode scheme found in $CONTAINER"
+            exit 1
+          fi
+          echo "Using scheme: $SCHEME"
+
+          DERIVED="$RUNNER_TEMP/LiveBuild"
+          START=$SECONDS
+          xcodebuild build \
+            "-$KIND" "$CONTAINER" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -derivedDataPath "$DERIVED" \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            > "$RUNNER_TEMP/build.log" 2>&1 || {
+              grep -E "error:" "$RUNNER_TEMP/build.log" | tail -30 || true
+              echo "::error::app build failed for scheme $SCHEME"
+              exit 1
+            }
+          echo "Build finished in $(( SECONDS - START )) seconds"
+
+          APP=$(find "$DERIVED/Build/Products" -maxdepth 2 -type d -name '*.app' -path '*iphonesimulator*' -print 2>/dev/null | head -1 || true)
+          if [[ -z "$APP" ]]; then
+            echo "::error::App bundle not found after build (is '$SCHEME' an iOS app?)"
+            exit 1
+          fi
+
+          xcrun simctl bootstatus "$DEVICE_ID" -b
+          xcrun simctl status_bar "$DEVICE_ID" override --time "9:41" --batteryState charged --batteryLevel 100 || true
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          echo "Installing $BUNDLE_ID"
+          xcrun simctl install "$DEVICE_ID" "$APP"
+          xcrun simctl launch "$DEVICE_ID" "$BUNDLE_ID"
+          sleep 3
+
+      - name: Start the simulator stream and open the tunnel
+        shell: bash
+        env:
+          DEVICE_ID: ${{ steps.prep.outputs.device_id }}
+        run: |
+          set -euo pipefail
+
+          wait_for() {
+            local file="$1" tries="$2"
+            for _ in $(seq 1 "$tries"); do
+              [[ -f "$file" ]] && return 0
+              sleep 2
+            done
+            return 1
+          }
+
+          # serve-sim refuses requests that arrive through a tunnel unless it has an auth token.
+          # The token is random, masked in logs, and only reaches Builder Mobile through the artifact.
+          TOKEN=$(openssl rand -hex 24)
+          echo "::add-mask::$TOKEN"
+
+          SS_BIN="$RUNNER_TEMP/ss/node_modules/.bin/serve-sim"
+          wait_for "$RUNNER_TEMP/ss.done" 90 || true
+          if [[ ! -x "$SS_BIN" ]]; then
+            echo "Falling back to npx"
+            SS_CMD=(npx --yes serve-sim@latest)
+          else
+            SS_CMD=("$SS_BIN")
+          fi
+
+          # Software JPEG stream: GitHub macOS runners are virtual machines without H.264 encode.
+          nohup "${SS_CMD[@]}" --codec mjpeg --panes none --fit -p 3200 --auth-token "$TOKEN" \
+            > "$RUNNER_TEMP/serve-sim.log" 2>&1 &
+          disown || true
+
+          READY=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:3200" > /dev/null 2>&1; then READY=1; break; fi
+            sleep 2
+          done
+          if [[ "$READY" != "1" ]]; then
+            echo "::error::serve-sim did not start"
+            tail -50 "$RUNNER_TEMP/serve-sim.log" || true
+            exit 1
+          fi
+
+          wait_for "$RUNNER_TEMP/cf.done" 60 || true
+          CF="$RUNNER_TEMP/cloudflared"
+          if [[ ! -x "$CF" ]]; then
+            echo "::error::cloudflared is not available"
+            tail -30 "$RUNNER_TEMP/cf.log" || true
+            exit 1
+          fi
+
+          # HTTP/2 over TCP is more reliable than the default QUIC (UDP) on these runners.
+          nohup "$CF" tunnel --url http://127.0.0.1:3200 --no-autoupdate --protocol http2 \
+            > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+          disown || true
+
+          URL=""
+          for _ in $(seq 1 60); do
+            URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -1 || true)
+            if [[ -n "$URL" ]]; then break; fi
+            sleep 1
+          done
+
+          if [[ -z "$URL" ]]; then
+            echo "::error::Could not obtain a tunnel address"
+            tail -30 "$RUNNER_TEMP/tunnel.log" | sed -E 's#https://[a-zA-Z0-9-]+\.trycloudflare\.com#<hidden>#g' || true
+            exit 1
+          fi
+
+          # Never print the address. The #token fragment signs the viewer in (serve-sim sets a cookie).
+          FULL="$URL/#token=$TOKEN"
+          echo "::add-mask::$URL"
+          echo "::add-mask::$FULL"
+          mkdir -p "$GITHUB_WORKSPACE/live-url"
+          printf '%s' "$FULL" > "$GITHUB_WORKSPACE/live-url/url.txt"
+          # give the new tunnel a moment to start routing
+          sleep 4
+
+      - name: Publish the address to Builder Mobile
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-preview-url
+          path: live-url/url.txt
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Keep the live session open
+        shell: bash
+        env:
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          MIN="${MINUTES:-30}"
+          if ! [[ "$MIN" =~ ^[0-9]+$ ]]; then MIN=30; fi
+          if (( MIN > 110 )); then MIN=110; fi
+          echo "Live session open for $MIN minutes. Stop it from the app to save minutes."
+          END=$((SECONDS + MIN * 60))
+          TICK=0
+          while (( SECONDS < END )); do
+            sleep 15
+            TICK=$((TICK + 1))
+            if (( TICK % 4 == 0 )); then
+              echo "load: $(sysctl -n vm.loadavg)  $(memory_pressure 2>/dev/null | grep 'free percentage' || true)"
+            fi
+            if ! pgrep -f "cloudflared tunnel" > /dev/null; then
+              echo "The tunnel stopped."
+              break
+            fi
+            if ! pgrep -f "serve-sim" > /dev/null; then
+              echo "serve-sim stopped."
+              break
+            fi
+          done
+
+      # Printed into the job log so Builder Mobile can show them (addresses are masked).
+      - name: Diagnostics
+        if: always()
+        shell: bash
+        run: |
+          for f in build.log serve-sim.log tunnel.log cf.log ss.log; do
+            if [[ -f "$RUNNER_TEMP/$f" ]]; then
+              echo "::group::$f (last lines)"
+              tail -40 "$RUNNER_TEMP/$f" | sed -E 's#https://[a-zA-Z0-9-]+\.trycloudflare\.com#<hidden>#g' || true
+              echo "::endgroup::"
+            fi
+          done

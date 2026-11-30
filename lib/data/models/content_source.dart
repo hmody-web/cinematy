@@ -156,4 +156,13 @@ const builtInContentSources = <ContentSourceDefinition>[
     description: 'مكتبة أكوام للأفلام والمسلسلات',
     sortOrder: 20,
   ),
+  ContentSourceDefinition(
+    id: 'cinejoy',
+    name: 'سينجوي',
+    baseUrl: 'https://cinejoy.to',
+    kind: ContentSourceKind.website,
+    builtIn: true,
+    description: 'مكتبة Cinejoy للأفلام والمسلسلات العالمية',
+    sortOrder: 30,
+  ),
 ];

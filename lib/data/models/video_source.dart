@@ -3,11 +3,18 @@ import '../../core/utils/json_utils.dart';
 import 'media_item.dart';
 
 class VideoSource {
-  const VideoSource({required this.url, this.quality = 'تلقائي', this.container = '', this.resolution = ''});
+  const VideoSource({
+    required this.url,
+    this.quality = 'تلقائي',
+    this.container = '',
+    this.resolution = '',
+    this.headers = const <String, String>{},
+  });
   final String url;
   final String quality;
   final String container;
   final String resolution;
+  final Map<String, String> headers;
 
   factory VideoSource.fromJson(Map<String, dynamic> json) {
     final resolution = JsonUtils.string(json, ['resolution', 'quality']);

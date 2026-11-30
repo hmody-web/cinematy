@@ -10,6 +10,7 @@ import '../models/content_source.dart';
 import '../models/episode.dart';
 import '../models/media_item.dart';
 import '../models/video_source.dart';
+import 'cinejoy_resolver.dart';
 
 class WebSourceApi {
   WebSourceApi(this.source)
@@ -67,6 +68,9 @@ class WebSourceApi {
         break;
       case 'royaldrama':
         values.add('https://royal-drama.com');
+        break;
+      case 'cinejoy':
+        values.add('https://cinejoy.to');
         break;
     }
     return values
@@ -740,43 +744,95 @@ class WebSourceApi {
     final raw = jsonDecode((await _getPage(url)).body);
     final rows = raw is Map ? raw['results'] : null;
     if (rows is! List) return const [];
-    return rows.whereType<Map>().map((e) {
+    final items = <MediaItem>[];
+    for (final e in rows.whereType<Map>()) {
       final map = Map<String, dynamic>.from(e);
-      final id = (map['id'] ?? '').toString();
+      if (map['adult'] == true) continue;
       final type =
           (map['media_type'] ?? (map.containsKey('name') ? 'tv' : 'movie'))
-              .toString();
+              .toString()
+              .trim();
+      if (type != 'movie' && type != 'tv') continue;
+      final id = (map['id'] ?? '').toString().trim();
+      if (id.isEmpty) continue;
+      final title = (map['title'] ??
+              map['name'] ??
+              map['original_title'] ??
+              map['original_name'] ??
+              '')
+          .toString()
+          .trim();
+      if (title.isEmpty) continue;
       final posterPath = (map['poster_path'] ?? '').toString();
       final backPath = (map['backdrop_path'] ?? '').toString();
-      return MediaItem(
-        id: 'tmdb:$type:$id',
-        title: (map['title'] ??
-                map['name'] ??
-                map['original_title'] ??
-                map['original_name'] ??
-                '')
-            .toString(),
-        description: (map['overview'] ?? '').toString(),
-        posterUrl: posterPath.isEmpty
-            ? ''
-            : 'https://image.tmdb.org/t/p/w500$posterPath',
-        backdropUrl: backPath.isEmpty
-            ? ''
-            : 'https://image.tmdb.org/t/p/w1280$backPath',
-        year: int.tryParse(
-              ((map['release_date'] ?? map['first_air_date'] ?? '')
-                  .toString()
-                  .split('-')
-                  .first),
-            ) ??
-            0,
-        rating: map['vote_average'] is num
-            ? (map['vote_average'] as num).toDouble()
-            : 0,
-        isSeries: type == 'tv',
-        raw: {...map, '_source': 'cinejoy', '_tmdbType': type},
+      items.add(
+        MediaItem(
+          id: 'tmdb:$type:$id',
+          title: title,
+          description: (map['overview'] ?? '').toString(),
+          posterUrl: posterPath.isEmpty
+              ? ''
+              : 'https://image.tmdb.org/t/p/w500$posterPath',
+          backdropUrl: backPath.isEmpty
+              ? ''
+              : 'https://image.tmdb.org/t/p/w1280$backPath',
+          year: int.tryParse(
+                ((map['release_date'] ?? map['first_air_date'] ?? '')
+                    .toString()
+                    .split('-')
+                    .first),
+              ) ??
+              0,
+          rating: map['vote_average'] is num
+              ? (map['vote_average'] as num).toDouble()
+              : 0,
+          isSeries: type == 'tv',
+          raw: {...map, '_source': 'cinejoy', '_tmdbType': type},
+        ),
       );
-    }).where((e) => e.id != 'tmdb::' && e.title.isNotEmpty).toList();
+    }
+    return items;
+  }
+
+  Future<List<MediaItem>> cinejoySection(String sectionId, {int page = 1}) {
+    final safePage = page < 1 ? 1 : page;
+    final String path;
+    switch (sectionId) {
+      case 'trending_movies':
+        path = 'trending/movie/week';
+        break;
+      case 'trending_tv':
+        path = 'trending/tv/week';
+        break;
+      case 'top_movies':
+        path = 'movie/top_rated';
+        break;
+      case 'top_tv':
+        path = 'tv/top_rated';
+        break;
+      default:
+        path = 'trending/movie/week';
+        break;
+    }
+    return _tmdbList(
+      'https://api.themoviedb.org/3/$path?api_key=$_tmdbKey&include_adult=false&language=ar&page=$safePage',
+    );
+  }
+
+  Future<List<SubtitleSource>> subtitles(String id) async {
+    if (source.id == 'cinejoy' && (id.startsWith('tmdb:') || id.contains('/watch/'))) {
+      final resolved = await CinejoyResolver.instance.resolve(
+        id,
+        baseUrl: source.baseUrl,
+      );
+      return resolved.subtitles;
+    }
+    return const <SubtitleSource>[];
+  }
+
+  void clearCache() {
+    _akwamListCache.clear();
+    CinejoyResolver.instance.clearCache();
   }
 
   Future<List<MediaItem>> search(String query, {int page = 1}) async {
@@ -1715,26 +1771,37 @@ class WebSourceApi {
   }
 
   Future<List<VideoSource>> videoSources(String id) async {
-    if (source.id == 'cinejoy' && id.startsWith('tmdb:')) {
-      final p = id.split(':');
-      if (p.length >= 3) {
-        final type = p[1] == 'tv' ? 'tv' : 'movie';
-        final tmdbId = p[2];
-        final extra = p.length >= 5 ? '&season=${p[3]}&episode=${p[4]}' : '';
-        try {
-          final raw = jsonDecode((await _getPage(
-            'https://data.vidsrcme.ru/api.php?type=$type&id=$tmdbId$extra',
-          ))
-              .body);
-          final data = raw is Map ? raw['data'] : null;
-          final streams = data is Map ? data['stream_urls'] : null;
-          if (streams is List) {
-            return streams
-                .map((e) => VideoSource(url: e.toString(), quality: 'المصدر'))
-                .where((e) => e.url.startsWith('http'))
-                .toList();
-          }
-        } catch (_) {}
+    if (source.id == 'cinejoy' && (id.startsWith('tmdb:') || id.contains('/watch/'))) {
+      final resolved = await CinejoyResolver.instance.resolve(
+        id,
+        baseUrl: source.baseUrl,
+      );
+      if (resolved.videos.isNotEmpty) {
+        return resolved.videos;
+      }
+
+      // خيار احتياطي عند تعذر WebView (مثل منصة الويب أو توقف cinejoy.to مؤقتاً).
+      if (id.startsWith('tmdb:')) {
+        final p = id.split(':');
+        if (p.length >= 3) {
+          final type = p[1] == 'tv' ? 'tv' : 'movie';
+          final tmdbId = p[2];
+          final extra = p.length >= 5 ? '&season=${p[3]}&episode=${p[4]}' : '';
+          try {
+            final raw = jsonDecode((await _getPage(
+              'https://data.vidsrcme.ru/api.php?type=$type&id=$tmdbId$extra',
+            ))
+                .body);
+            final data = raw is Map ? raw['data'] : null;
+            final streams = data is Map ? data['stream_urls'] : null;
+            if (streams is List) {
+              return streams
+                  .map((e) => VideoSource(url: e.toString(), quality: 'المصدر'))
+                  .where((e) => e.url.startsWith('http'))
+                  .toList();
+            }
+          } catch (_) {}
+        }
       }
       return const [];
     }
@@ -1821,6 +1888,14 @@ class WebSourceApi {
         MediaCategory(id: 'series', title: 'مسلسلات'),
       ];
     }
+    if (source.id == 'cinejoy') {
+      return const <MediaCategory>[
+        MediaCategory(id: 'trending_movies', title: 'أفلام رائجة'),
+        MediaCategory(id: 'trending_tv', title: 'مسلسلات رائجة'),
+        MediaCategory(id: 'top_movies', title: 'أفلام الأعلى تقييماً'),
+        MediaCategory(id: 'top_tv', title: 'مسلسلات الأعلى تقييماً'),
+      ];
+    }
     return const <MediaCategory>[MediaCategory(id: 'all', title: 'الكل')];
   }
 
@@ -1832,6 +1907,10 @@ class WebSourceApi {
       final movies = await _akwamList('movies', page: page);
       final series = await _akwamList('series', page: page);
       return <MediaItem>[...movies, ...series];
+    }
+    if (source.id == 'cinejoy') {
+      if (id == 'all') return home();
+      return cinejoySection(id, page: page);
     }
     return home();
   }

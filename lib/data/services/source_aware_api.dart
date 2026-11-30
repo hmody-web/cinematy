@@ -53,6 +53,24 @@ class SourceAwareApi extends CinemanaApi {
           MediaSection(id: 'akwam_series', title: 'مسلسلات', items: results[1]),
       ];
     }
+    if (source.id == 'cinejoy') {
+      final results = await Future.wait<List<MediaItem>>([
+        _web.cinejoySection('trending_movies', page: 1),
+        _web.cinejoySection('trending_tv', page: 1),
+        _web.cinejoySection('top_movies', page: 1),
+        _web.cinejoySection('top_tv', page: 1),
+      ]);
+      return <MediaSection>[
+        if (results[0].isNotEmpty)
+          MediaSection(id: 'cinejoy_trending_movies', title: 'أفلام رائجة', items: results[0]),
+        if (results[1].isNotEmpty)
+          MediaSection(id: 'cinejoy_trending_tv', title: 'مسلسلات رائجة', items: results[1]),
+        if (results[2].isNotEmpty)
+          MediaSection(id: 'cinejoy_top_movies', title: 'أفلام الأعلى تقييماً', items: results[2]),
+        if (results[3].isNotEmpty)
+          MediaSection(id: 'cinejoy_top_tv', title: 'مسلسلات الأعلى تقييماً', items: results[3]),
+      ];
+    }
     final items = await _home();
     if (items.isEmpty) return const [];
     final sectionItems = source.id == 'alooytv'
@@ -77,6 +95,9 @@ class SourceAwareApi extends CinemanaApi {
       if (collectionId == 'akwam_series') {
         return _web.categoryVideos('series', page: 1);
       }
+    }
+    if (source.id == 'cinejoy' && collectionId.startsWith('cinejoy_')) {
+      return _web.cinejoySection(collectionId.substring('cinejoy_'.length), page: 1);
     }
     return _home();
   }
@@ -211,12 +232,14 @@ class SourceAwareApi extends CinemanaApi {
   @override
   Future<List<SubtitleSource>> subtitles(String id) async {
     if (_isCinemana) return super.subtitles(id);
+    if (source.id == 'cinejoy') return _web.subtitles(id);
     return const [];
   }
 
   @override
   Future<List<SubtitleSource>> subtitlesFor(MediaItem media) async {
     if (_isCinemana) return super.subtitlesFor(media);
+    if (source.id == 'cinejoy') return _web.subtitles(media.id);
     return const [];
   }
 
@@ -241,5 +264,6 @@ class SourceAwareApi extends CinemanaApi {
   @override
   Future<void> clearApiCache() async {
     if (_isCinemana) await super.clearApiCache();
+    _web.clearCache();
   }
 }

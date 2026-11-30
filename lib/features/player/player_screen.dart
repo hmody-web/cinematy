@@ -143,6 +143,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   VideoSource? _selectedSource;
   SubtitleSource? _selectedSubtitle;
   String? _currentMediaUrl;
+  Map<String, String> _currentMediaHeaders = const <String, String>{};
 
   BoxFit _videoFit = BoxFit.contain;
   double _playbackRate = 1.0;
@@ -1364,7 +1365,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _previewWarmupPlayer = player;
       // media_kit لا يفك ترميز الفيديو للـ screenshot بدون VideoController مرتبط.
       _previewWarmupController = VideoController(player);
-      await player.open(Media(url), play: false);
+      await player.open(
+        Media(
+          url,
+          httpHeaders: _currentMediaHeaders.isEmpty ? null : _currentMediaHeaders,
+        ),
+        play: false,
+      );
       await player.setVolume(0);
       return player;
     } catch (_) {
@@ -1561,7 +1568,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _previewPlayer = player;
       // ربط VideoController ضروري حتى يبدأ libmpv بفك ترميز إطارات الفيديو.
       _previewController = VideoController(player);
-      await player.open(Media(url), play: false);
+      await player.open(
+        Media(
+          url,
+          httpHeaders: _currentMediaHeaders.isEmpty ? null : _currentMediaHeaders,
+        ),
+        play: false,
+      );
       await player.setVolume(0);
       _previewReady = true;
       return player;
@@ -1774,6 +1787,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     Duration? target,
     required bool playAfterOpen,
   }) async {
+    _currentMediaHeaders = const <String, String>{};
     await _player.open(Media(url), play: false);
     await _waitForPlayableDuration();
     if (target != null && target > Duration.zero) {
@@ -1825,7 +1839,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (mounted) setState(() {});
     try {
       _currentMediaUrl = source.url;
-      await _player.open(Media(source.url), play: false);
+      _currentMediaHeaders = source.headers;
+      await _player.open(
+        Media(
+          source.url,
+          httpHeaders: source.headers.isEmpty ? null : source.headers,
+        ),
+        play: false,
+      );
       await _waitForPlayableDuration();
 
       if (oldPosition > Duration.zero) {

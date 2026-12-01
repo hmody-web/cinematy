@@ -40,6 +40,7 @@ jobs:
 
     steps:
       - name: Checkout source
+        uses: actions/checkout@v4
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -49,8 +50,6 @@ jobs:
       - name: Install Flutter dependencies
         working-directory: ${{ inputs.project_path || '.' }}
         run: flutter pub get
-
-        uses: actions/checkout@v4
 
       - name: Boot the simulator and download tools in parallel
         id: prep

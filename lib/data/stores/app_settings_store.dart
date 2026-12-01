@@ -194,11 +194,27 @@ class AppSettingsStore extends ChangeNotifier {
         );
       }
 
+      // سينجوي يبقى مهيأً على محلّل Cinejoy حتى لو عُدّل دومينه من اللوحة.
+      if (source.id == 'cinejoy') {
+        final builtIn = builtInContentSources[2];
+        normalized = normalized.copyWith(
+          baseUrl: normalized.baseUrl.trim().isEmpty
+              ? builtIn.baseUrl
+              : normalized.baseUrl,
+          kind: ContentSourceKind.website,
+          builtIn: true,
+          description: normalized.description.isEmpty
+              ? builtIn.description
+              : normalized.description,
+        );
+      }
+
       byId[normalized.id] = normalized;
     }
 
     // حتى لو انحذف سينمانا بالغلط من JSON، لا نخلي التطبيق بدون مصدر رئيسي.
     byId.putIfAbsent('cinemana', () => builtInContentSources.first);
+    byId.putIfAbsent('cinejoy', () => builtInContentSources[2]);
 
     final result = byId.values.toList()
       ..sort((a, b) {

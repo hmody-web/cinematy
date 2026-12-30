@@ -5,6 +5,10 @@ import CoreVideo
 import Flutter
 import UIKit
 
+#if canImport(VLCKit)
+import VLCKit
+#endif
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   override func application(
@@ -32,31 +36,8 @@ import UIKit
       try session.setCategory(.playback, mode: .moviePlayback, options: [])
       try session.setActive(true)
     } catch {
-      // AVPlayer retries audio-session activation when playback begins.
+      // Audio session will be re-activated when playback begins.
     }
-  }
-}
-
-private final class CinematyTvPlayerContainerView: UIView {
-  let playerLayer = AVPlayerLayer()
-
-  override init(frame: CGRect) {
-    super.init(frame: frame)
-    backgroundColor = .black
-    playerLayer.videoGravity = .resizeAspect
-    layer.addSublayer(playerLayer)
-  }
-
-  required init?(coder: NSCoder) {
-    fatalError("init(coder:) has not been implemented")
-  }
-
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    playerLayer.frame = bounds
-    CATransaction.commit()
   }
 }
 
@@ -77,32 +58,271 @@ private final class CinematyTvPlayerFactory: NSObject, FlutterPlatformViewFactor
     viewIdentifier viewId: Int64,
     arguments args: Any?
   ) -> FlutterPlatformView {
-    CinematyTvPlayerView(
+    #if canImport(VLCKit)
+    return CinematyVlcPlayerView(
       frame: frame,
       viewId: viewId,
       args: args as? [String: Any],
       messenger: messenger
     )
+    #else
+    return CinematyAvFallbackPlayerView(
+      frame: frame,
+      viewId: viewId,
+      args: args as? [String: Any],
+      messenger: messenger
+    )
+    #endif
   }
 }
 
-private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictureInPictureControllerDelegate {
-  private let container: CinematyTvPlayerContainerView
-  private let player = AVPlayer()
-  private var pipController: AVPictureInPictureController?
+#if canImport(VLCKit)
+/// Dedicated background queue to stop/release old VLCMediaPlayer instances
+/// without blocking the main thread during fast channel zapping.
+private enum CinematyVlcTeardown {
+  static let queue = DispatchQueue(label: "cinematy.vlc.teardown", qos: .utility)
+
+  static func stopAndRelease(_ player: VLCMediaPlayer?) {
+    guard let player else { return }
+    player.delegate = nil
+    player.drawable = nil
+    queue.async {
+      player.stop()
+      player.media = nil
+    }
+  }
+}
+
+/// Bridges VLCKit 4's VLCDrawable + VLCPictureInPictureDrawable +
+/// VLCPictureInPictureMediaControlling protocols so raw MPEG-TS (.ts) and HLS
+/// live IPTV streams render natively and enter iOS Picture-in-Picture
+/// automatically when the user leaves the app.
+private final class CinematyVlcPipBridge: NSObject,
+  VLCDrawable,
+  VLCPictureInPictureDrawable,
+  VLCPictureInPictureMediaControlling,
+  VLCMediaPlayerDelegate
+{
+  weak var hostView: UIView?
+  weak var mediaPlayer: VLCMediaPlayer?
+  private weak var pipController: VLCPictureInPictureWindowControlling?
+
+  private var isPiPStarted = false
+  private var resignObserver: NSObjectProtocol?
+  private var activeObserver: NSObjectProtocol?
+
+  var onStateChanged: ((VLCMediaPlayerState) -> Void)?
+  var onPipChanged: ((Bool) -> Void)?
+
+  override init() {
+    super.init()
+
+    resignObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.willResignActiveNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      if self.isMediaPlaying(), !self.isPiPStarted {
+        self.startPictureInPicture()
+      }
+    }
+
+    activeObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.didBecomeActiveNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      if self.isPiPStarted {
+        self.pipController?.invalidatePlaybackState()
+      }
+    }
+  }
+
+  deinit {
+    if let obs = resignObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
+    if let obs = activeObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
+  }
+
+  func attach(mediaPlayer: VLCMediaPlayer, to hostView: UIView) {
+    self.hostView = hostView
+    self.mediaPlayer = mediaPlayer
+    mediaPlayer.delegate = self
+    mediaPlayer.drawable = self
+  }
+
+  func detach() {
+    if isPiPStarted {
+      pipController?.stopPictureInPicture()
+      isPiPStarted = false
+    }
+    mediaPlayer?.delegate = nil
+    mediaPlayer?.drawable = nil
+    mediaPlayer = nil
+    pipController = nil
+  }
+
+  func startPictureInPicture() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let controller = self.pipController, !self.isPiPStarted else { return }
+      controller.startPictureInPicture()
+    }
+  }
+
+  func stopPictureInPicture() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let controller = self.pipController, self.isPiPStarted else { return }
+      controller.stopPictureInPicture()
+    }
+  }
+
+  // MARK: - VLCDrawable
+
+  func addSubview(_ view: UIView) {
+    DispatchQueue.main.async { [weak self] in
+      guard let host = self?.hostView else { return }
+      for existing in host.subviews where existing !== view {
+        existing.removeFromSuperview()
+      }
+      view.frame = host.bounds
+      view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      host.addSubview(view)
+    }
+  }
+
+  func bounds() -> CGRect {
+    if Thread.isMainThread {
+      return hostView?.bounds ?? .zero
+    }
+    var result: CGRect = .zero
+    DispatchQueue.main.sync {
+      result = self.hostView?.bounds ?? .zero
+    }
+    return result
+  }
+
+  // MARK: - VLCPictureInPictureDrawable
+
+  func mediaController() -> VLCPictureInPictureMediaControlling? {
+    self
+  }
+
+  func pictureInPictureReady() -> ((VLCPictureInPictureWindowControlling?) -> Void)? {
+    return { [weak self] controller in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.pipController = controller
+
+        // Enable iOS automatic PiP from inline playback when supported.
+        if let obj = controller as? NSObject,
+           obj.responds(to: NSSelectorFromString("avPipController")),
+           let avPip = obj.value(forKey: "avPipController") as? AVPictureInPictureController {
+          if #available(iOS 14.2, *) {
+            avPip.canStartPictureInPictureAutomaticallyFromInline = true
+          }
+        }
+
+        controller?.stateChangeEventHandler = { [weak self] started in
+          DispatchQueue.main.async {
+            guard let self else { return }
+            self.isPiPStarted = started
+            self.onPipChanged?(started)
+          }
+        }
+        controller?.invalidatePlaybackState()
+      }
+    }
+  }
+
+  // MARK: - VLCPictureInPictureMediaControlling
+
+  func play() {
+    DispatchQueue.main.async { [weak self] in
+      self?.mediaPlayer?.play()
+      self?.pipController?.invalidatePlaybackState()
+    }
+  }
+
+  func pause() {
+    DispatchQueue.main.async { [weak self] in
+      self?.mediaPlayer?.pause()
+      self?.pipController?.invalidatePlaybackState()
+    }
+  }
+
+  func seek(by offset: Int64, completion: @escaping () -> Void) {
+    completion()
+  }
+
+  func mediaLength() -> Int64 {
+    Int64(mediaPlayer?.media?.length.intValue ?? 0)
+  }
+
+  func mediaTime() -> Int64 {
+    Int64(mediaPlayer?.time.intValue ?? 0)
+  }
+
+  func isMediaSeekable() -> Bool {
+    false
+  }
+
+  func isMediaPlaying() -> Bool {
+    mediaPlayer?.isPlaying ?? false
+  }
+
+  // MARK: - VLCMediaPlayerDelegate
+
+  func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.pipController?.invalidatePlaybackState()
+      self.onStateChanged?(newState)
+    }
+  }
+
+  func mediaPlayerLengthChanged(_ newLength: Int64) {
+    DispatchQueue.main.async { [weak self] in
+      self?.pipController?.invalidatePlaybackState()
+    }
+  }
+}
+
+private final class CinematyVlcContainerView: UIView {
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = .black
+    clipsToBounds = true
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    for subview in subviews {
+      subview.frame = bounds
+    }
+  }
+}
+
+private final class CinematyVlcPlayerView: NSObject, FlutterPlatformView {
+  private let container: CinematyVlcContainerView
+  private let bridge = CinematyVlcPipBridge()
+  private var player: VLCMediaPlayer?
   private var channel: FlutterMethodChannel?
 
-  private var currentURL: String = ""
-  private var currentFallbackURL: String?
+  private var candidateURLs: [String] = []
+  private var candidateIndex = 0
   private var currentHeaders: [String: String] = [:]
-  private var didTryFallback = false
-  private var currentItemGeneration = 0
-
-  private var fallbackWorkItem: DispatchWorkItem?
-  private var itemStatusObservation: NSKeyValueObservation?
-  private var timeControlObservation: NSKeyValueObservation?
-  private var frameProbeTimer: Timer?
-  private var videoOutput: AVPlayerItemVideoOutput?
+  private var openGeneration = 0
+  private var stallWorkItem: DispatchWorkItem?
+  private var isPlayingState = false
 
   init(
     frame: CGRect,
@@ -110,38 +330,35 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     args: [String: Any]?,
     messenger: FlutterBinaryMessenger
   ) {
-    container = CinematyTvPlayerContainerView(frame: frame)
+    container = CinematyVlcContainerView(frame: frame)
     super.init()
 
-    container.playerLayer.player = player
-    player.actionAtItemEnd = .none
-    // Start live playback quickly instead of stalling on large initial buffers.
-    player.automaticallyWaitsToMinimizeStalling = false
-
-    timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-      guard let self else { return }
-      DispatchQueue.main.async {
-        switch player.timeControlStatus {
-        case .waitingToPlayAtSpecifiedRate:
-          self.emit("buffering", true)
-        case .playing:
-          self.emit("buffering", false)
-          self.emit("playing", true)
-        case .paused:
-          self.emit("playing", false)
-        @unknown default:
-          break
-        }
-      }
+    bridge.onPipChanged = { [weak self] active in
+      self?.emit("pipChanged", active)
     }
 
-    if AVPictureInPictureController.isPictureInPictureSupported(),
-       let controller = AVPictureInPictureController(playerLayer: container.playerLayer) {
-      controller.delegate = self
-      if #available(iOS 14.2, *) {
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
+    bridge.onStateChanged = { [weak self] state in
+      guard let self else { return }
+      switch state {
+      case .opening, .buffering:
+        self.emit("buffering", true)
+      case .playing:
+        self.stallWorkItem?.cancel()
+        self.isPlayingState = true
+        self.emit("buffering", false)
+        self.emit("playing", true)
+        self.emit("error", nil)
+      case .paused:
+        self.isPlayingState = false
+        self.emit("playing", false)
+      case .error:
+        self.isPlayingState = false
+        self.tryNextCandidateOrEmitError()
+      case .stopped, .stopping:
+        self.isPlayingState = false
+      @unknown default:
+        break
       }
-      pipController = controller
     }
 
     let methodChannel = FlutterMethodChannel(
@@ -165,19 +382,19 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
         }
         let fallback = body["fallbackUrl"] as? String
         let headers = body["headers"] as? [String: String] ?? [:]
-        self.open(url, fallbackURL: fallback, headers: headers)
+        self.open(url: url, fallbackURL: fallback, headers: headers)
         result(nil)
       case "play":
-        self.player.play()
+        self.player?.play()
         result(nil)
       case "pause":
-        self.player.pause()
+        self.player?.pause()
         result(nil)
       case "startPiP":
-        self.startPictureInPicture()
+        self.bridge.startPictureInPicture()
         result(nil)
       case "stopPiP":
-        self.pipController?.stopPictureInPicture()
+        self.bridge.stopPictureInPicture()
         result(nil)
       case "isPiPSupported":
         result(AVPictureInPictureController.isPictureInPictureSupported())
@@ -189,18 +406,16 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     if let url = args?["url"] as? String {
       let fallback = args?["fallbackUrl"] as? String
       let headers = args?["headers"] as? [String: String] ?? [:]
-      open(url, fallbackURL: fallback, headers: headers)
+      open(url: url, fallbackURL: fallback, headers: headers)
     }
   }
 
   deinit {
-    fallbackWorkItem?.cancel()
-    frameProbeTimer?.invalidate()
-    itemStatusObservation?.invalidate()
-    timeControlObservation?.invalidate()
+    stallWorkItem?.cancel()
     channel?.setMethodCallHandler(nil)
-    player.pause()
-    player.replaceCurrentItem(with: nil)
+    bridge.detach()
+    CinematyVlcTeardown.stopAndRelease(player)
+    player = nil
   }
 
   func view() -> UIView {
@@ -213,229 +428,201 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     }
   }
 
-  private func open(_ urlString: String, fallbackURL: String?, headers: [String: String]) {
-    currentURL = urlString
-    currentFallbackURL = fallbackURL
-    currentHeaders = headers
-    didTryFallback = false
-    currentItemGeneration += 1
+  private func buildCandidates(primary: String, fallback: String?) -> [String] {
+    var list: [String] = []
+    func appendUnique(_ raw: String?) {
+      guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+      if !list.contains(raw) {
+        list.append(raw)
+      }
+    }
+    appendUnique(primary)
+    appendUnique(fallback)
 
-    fallbackWorkItem?.cancel()
-    frameProbeTimer?.invalidate()
-    itemStatusObservation?.invalidate()
+    // Add automatic .ts <-> .m3u8 alternate if not already present.
+    if var comps = URLComponents(string: primary) {
+      let path = comps.path
+      let ext = (path as NSString).pathExtension.lowercased()
+      if ext == "ts" {
+        comps.path = (path as NSString).deletingPathExtension + ".m3u8"
+        appendUnique(comps.string)
+      } else if ext == "m3u8" {
+        comps.path = (path as NSString).deletingPathExtension + ".ts"
+        appendUnique(comps.string)
+      }
+    }
+    return list
+  }
+
+  private func open(url: String, fallbackURL: String?, headers: [String: String]) {
+    candidateURLs = buildCandidates(primary: url, fallback: fallbackURL)
+    candidateIndex = 0
+    currentHeaders = headers
+    startCurrentCandidate()
+  }
+
+  private func startCurrentCandidate() {
+    stallWorkItem?.cancel()
+    openGeneration += 1
+    let gen = openGeneration
 
     emit("buffering", true)
     emit("error", nil)
 
-    guard let url = URL(string: urlString) else {
+    guard candidateIndex < candidateURLs.count,
+          let mediaURL = URL(string: candidateURLs[candidateIndex]) else {
       emit("buffering", false)
-      emit("error", "رابط القناة غير صالح")
+      emit("error", "تعذر تشغيل هذه القناة حالياً. جرّب جودة أخرى أو إعادة المحاولة.")
       return
     }
 
-    let item = makePlayerItem(url: url, headers: headers)
-    observe(item, originalURL: urlString, generation: currentItemGeneration)
-    player.replaceCurrentItem(with: item)
-    player.play()
-  }
+    // Ensure audio session stays active for live playback & PiP.
+    do {
+      let session = AVAudioSession.sharedInstance()
+      try session.setCategory(.playback, mode: .moviePlayback, options: [])
+      try session.setActive(true)
+    } catch {}
 
-  private func makePlayerItem(url: URL, headers: [String: String]) -> AVPlayerItem {
-    var effectiveHeaders = headers
-    if effectiveHeaders["User-Agent"] == nil {
-      effectiveHeaders["User-Agent"] = "VLC/3.0.20 LibVLC/3.0.20"
-    }
-    let asset = AVURLAsset(
-      url: url,
-      options: ["AVURLAssetHTTPHeaderFieldsKey": effectiveHeaders]
-    )
-    let item = AVPlayerItem(asset: asset)
+    // VLCKit 4.0.0a22-a26 workaround: create a fresh VLCMediaPlayer per channel
+    // so the vout display view always attaches reliably without black screens.
+    let oldPlayer = player
+    bridge.detach()
+    CinematyVlcTeardown.stopAndRelease(oldPlayer)
 
-    // Attach video output so we can catch audio-only HEVC/TS feeds fast.
-    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-      kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    let newPlayer = VLCMediaPlayer()
+    player = newPlayer
+    bridge.attach(mediaPlayer: newPlayer, to: container)
+
+    let userAgent = currentHeaders["User-Agent"] ?? "VLC/3.0.20 LibVLC/3.0.20"
+    let media = VLCMedia(url: mediaURL)
+    media.addOptions([
+      "network-caching": 1500,
+      "live-caching": 1500,
+      "http-reconnect": true,
+      "http-user-agent": userAgent,
     ])
-    item.add(output)
-    videoOutput = output
+    newPlayer.media = media
+    newPlayer.play()
 
-    // Shorter forward buffer = much faster channel zapping.
-    item.preferredForwardBufferDuration = 2.0
-    item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
-    return item
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, gen == self.openGeneration else { return }
+      if !self.isPlayingState {
+        self.tryNextCandidateOrEmitError()
+      }
+    }
+    stallWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: work)
   }
 
-  private func observe(_ item: AVPlayerItem, originalURL: String, generation: Int) {
-    itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-      guard let self, generation == self.currentItemGeneration else { return }
+  private func tryNextCandidateOrEmitError() {
+    stallWorkItem?.cancel()
+    if candidateIndex + 1 < candidateURLs.count {
+      candidateIndex += 1
+      startCurrentCandidate()
+      return
+    }
+    emit("buffering", false)
+    emit("error", "تعذر تشغيل هذه القناة حالياً. جرّب جودة أخرى أو إعادة المحاولة.")
+  }
+}
+#endif
 
-      if item.status == .failed {
-        if !self.tryFallback(reason: item.error?.localizedDescription) {
-          self.emit("buffering", false)
-          self.emit("error", "تعذر تشغيل هذه القناة حالياً. جرّب جودة أخرى أو إعادة المحاولة.")
+// MARK: - Fallback AVPlayer (used only if VLCKit is unavailable)
+
+private final class CinematyAvFallbackContainerView: UIView {
+  let playerLayer = AVPlayerLayer()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    backgroundColor = .black
+    playerLayer.videoGravity = .resizeAspect
+    layer.addSublayer(playerLayer)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    playerLayer.frame = bounds
+    CATransaction.commit()
+  }
+}
+
+private final class CinematyAvFallbackPlayerView: NSObject, FlutterPlatformView, AVPictureInPictureControllerDelegate {
+  private let container: CinematyAvFallbackContainerView
+  private let player = AVPlayer()
+  private var pipController: AVPictureInPictureController?
+  private var channel: FlutterMethodChannel?
+
+  init(
+    frame: CGRect,
+    viewId: Int64,
+    args: [String: Any]?,
+    messenger: FlutterBinaryMessenger
+  ) {
+    container = CinematyAvFallbackContainerView(frame: frame)
+    super.init()
+    container.playerLayer.player = player
+    player.automaticallyWaitsToMinimizeStalling = false
+
+    if AVPictureInPictureController.isPictureInPictureSupported(),
+       let controller = AVPictureInPictureController(playerLayer: container.playerLayer) {
+      controller.delegate = self
+      if #available(iOS 14.2, *) {
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+      }
+      pipController = controller
+    }
+
+    let methodChannel = FlutterMethodChannel(
+      name: "cinematy/tv_native_player/\(viewId)",
+      binaryMessenger: messenger
+    )
+    channel = methodChannel
+    methodChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self else { result(nil); return }
+      switch call.method {
+      case "open":
+        if let body = call.arguments as? [String: Any],
+           let urlStr = body["url"] as? String,
+           let url = URL(string: urlStr) {
+          let headers = body["headers"] as? [String: String] ?? [:]
+          let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+          self.player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+          self.player.play()
         }
-        return
-      }
-
-      if item.status == .readyToPlay {
-        self.emit("buffering", false)
-        self.startDecodedFrameProbe(for: item, originalURL: originalURL, generation: generation)
-      }
-    }
-
-    // Don't leave the user staring at a black screen: switch to fallback after 3.0s if not ready.
-    let work = DispatchWorkItem { [weak self, weak item] in
-      guard let self, let item,
-            generation == self.currentItemGeneration,
-            self.currentURL == originalURL else { return }
-      if item.status != .readyToPlay {
-        if !self.tryFallback(reason: "timeout") {
-          self.emit("buffering", false)
-          self.emit("error", "انتهت مهلة الاتصال بالبث المباشر.")
-        }
-      }
-    }
-    fallbackWorkItem = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
-  }
-
-  private func startDecodedFrameProbe(
-    for item: AVPlayerItem,
-    originalURL: String,
-    generation: Int
-  ) {
-    frameProbeTimer?.invalidate()
-
-    let tracks = item.asset.tracks(withMediaType: .video)
-    let hasVideoTrack = !tracks.isEmpty
-    let isHEVC = tracks.contains(where: isHevcTrack)
-    let isRawTS = URL(string: originalURL)?.pathExtension.lowercased() == "ts"
-
-    guard isHEVC || isRawTS || !hasVideoTrack else { return }
-
-    var attempts = 0
-    let maxAttempts = 10 // ~2.5s after readyToPlay.
-    frameProbeTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self, weak item] timer in
-      guard let self, let item,
-            generation == self.currentItemGeneration,
-            self.currentURL == originalURL else {
-        timer.invalidate()
-        return
-      }
-
-      attempts += 1
-      if let output = self.videoOutput {
-        let time = self.player.currentTime()
-        if output.hasNewPixelBuffer(forItemTime: time) {
-          timer.invalidate()
-          return
-        }
-      }
-
-      if attempts >= maxAttempts {
-        timer.invalidate()
-        _ = self.tryFallback(reason: "no_video_frames")
+        result(nil)
+      case "play":
+        self.player.play()
+        result(nil)
+      case "pause":
+        self.player.pause()
+        result(nil)
+      case "startPiP":
+        self.pipController?.startPictureInPicture()
+        result(nil)
+      case "stopPiP":
+        self.pipController?.stopPictureInPicture()
+        result(nil)
+      case "isPiPSupported":
+        result(AVPictureInPictureController.isPictureInPictureSupported())
+      default:
+        result(FlutterMethodNotImplemented)
       }
     }
   }
 
-  private func isHevcTrack(_ track: AVAssetTrack) -> Bool {
-    for case let description as CMFormatDescription in track.formatDescriptions {
-      let subtype = CMFormatDescriptionGetMediaSubType(description)
-      if subtype == kCMVideoCodecType_HEVC || subtype == fourCC("hev1") {
-        return true
-      }
-    }
-    return false
+  func view() -> UIView { container }
+
+  func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+    channel?.invokeMethod("pipChanged", arguments: true)
   }
 
-  private func fourCC(_ value: String) -> FourCharCode {
-    var result: FourCharCode = 0
-    for scalar in value.unicodeScalars.prefix(4) {
-      result = (result << 8) + FourCharCode(scalar.value)
-    }
-    return result
-  }
-
-  private func alternateStreamURL(of urlString: String) -> String? {
-    guard var components = URLComponents(string: urlString) else { return nil }
-    let path = components.path
-    let ext = (path as NSString).pathExtension.lowercased()
-    if ext == "ts" {
-      components.path = (path as NSString).deletingPathExtension + ".m3u8"
-      return components.string
-    } else if ext == "m3u8" {
-      components.path = (path as NSString).deletingPathExtension + ".ts"
-      return components.string
-    }
-    return nil
-  }
-
-  @discardableResult
-  private func tryFallback(reason: String?) -> Bool {
-    guard !didTryFallback else { return false }
-    let nextURL = currentFallbackURL ?? alternateStreamURL(of: currentURL)
-    guard let target = nextURL, target != currentURL, let url = URL(string: target) else {
-      return false
-    }
-
-    didTryFallback = true
-    currentURL = target
-    currentItemGeneration += 1
-    let generation = currentItemGeneration
-
-    fallbackWorkItem?.cancel()
-    frameProbeTimer?.invalidate()
-    itemStatusObservation?.invalidate()
-
-    emit("buffering", true)
-    let item = makePlayerItem(url: url, headers: currentHeaders)
-    observe(item, originalURL: target, generation: generation)
-    player.replaceCurrentItem(with: item)
-    player.play()
-    return true
-  }
-
-  private func startPictureInPicture() {
-    guard let controller = pipController,
-          AVPictureInPictureController.isPictureInPictureSupported(),
-          !controller.isPictureInPictureActive
-    else { return }
-
-    if controller.isPictureInPicturePossible {
-      controller.startPictureInPicture()
-    } else {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak controller] in
-        guard let controller,
-              controller.isPictureInPicturePossible,
-              !controller.isPictureInPictureActive
-        else { return }
-        controller.startPictureInPicture()
-      }
-    }
-  }
-
-  func pictureInPictureControllerDidStartPictureInPicture(
-    _ pictureInPictureController: AVPictureInPictureController
-  ) {
-    emit("pipChanged", true)
-  }
-
-  func pictureInPictureControllerDidStopPictureInPicture(
-    _ pictureInPictureController: AVPictureInPictureController
-  ) {
-    emit("pipChanged", false)
-  }
-
-  func pictureInPictureController(
-    _ pictureInPictureController: AVPictureInPictureController,
-    failedToStartPictureInPictureWithError error: Error
-  ) {
-    emit("pipChanged", false)
-  }
-
-  func pictureInPictureController(
-    _ pictureInPictureController: AVPictureInPictureController,
-    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
-  ) {
-    completionHandler(true)
+  func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+    channel?.invokeMethod("pipChanged", arguments: false)
   }
 }

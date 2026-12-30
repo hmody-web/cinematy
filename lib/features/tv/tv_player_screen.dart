@@ -23,11 +23,13 @@ class TvPlayerScreen extends StatefulWidget {
     required this.channel,
     required this.channels,
     required this.service,
+    this.variants = const [],
   });
 
   final TvChannel channel;
   final List<TvChannel> channels;
   final XtreamTvService service;
+  final List<TvChannel> variants;
 
   @override
   State<TvPlayerScreen> createState() => _TvPlayerScreenState();
@@ -43,11 +45,13 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   StreamSubscription<bool>? _bufferingSub;
   StreamSubscription<bool>? _playingSub;
   StreamSubscription<bool>? _pipSub;
+  StreamSubscription<String?>? _iosErrorSub;
 
   late TvChannel _current;
   bool _buffering = true;
   bool _playing = true;
   bool _pipMode = false;
+  String? _streamError;
   bool _showControls = true;
   bool _showRail = false;
   Timer? _controlsTimer;
@@ -60,7 +64,11 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   bool _openingStream = false;
 
   bool get _isIOS => !kIsWeb && Platform.isIOS;
-  String get _streamUrl => widget.service.streamUrl(_current);
+  // Use HLS (.m3u8) first on iOS for fast hardware-decoded startup & PiP,
+  // with automatic .ts fallback handled inside AppDelegate.swift.
+  String get _streamUrl =>
+      _isIOS ? widget.service.hlsStreamUrl(_current) : widget.service.streamUrl(_current);
+  String get _fallbackStreamUrl => widget.service.streamUrl(_current);
 
   Future<void> _enterTrueFullscreen() async {
     // Hide both the Android status bar and navigation/gesture bar.
@@ -108,11 +116,42 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
       });
       _openCurrent();
     } else {
-      _buffering = false;
+      _buffering = true;
+      _bufferingSub = _iosController.bufferingStream.listen((value) {
+        if (mounted) setState(() => _buffering = value);
+      });
+      _playingSub = _iosController.playingStream.listen((value) {
+        if (mounted) setState(() => _playing = value);
+      });
+      _pipSub = _iosController.pipStream.listen((value) {
+        if (!mounted) return;
+        setState(() {
+          _pipMode = value;
+          if (value) {
+            _showControls = false;
+            _showRail = false;
+          } else {
+            _showControls = true;
+          }
+        });
+        if (!value) {
+          _enterTrueFullscreen();
+          _scheduleControlsHide();
+        }
+      });
+      _iosErrorSub = _iosController.errorStream.listen((msg) {
+        if (mounted) {
+          setState(() {
+            _streamError = msg;
+            if (msg != null) _buffering = false;
+          });
+        }
+      });
     }
 
-    TvSystemPip.setActive(true);
-    _pipSub = TvSystemPip.state.listen((value) {
+    if (!_isIOS) {
+      TvSystemPip.setActive(true);
+      _pipSub = TvSystemPip.state.listen((value) {
       if (!mounted) return;
       setState(() {
         _pipMode = value;
@@ -127,7 +166,8 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
         _enterTrueFullscreen();
         _scheduleControlsHide();
       }
-    });
+      });
+    }
 
     _scheduleControlsHide();
   }
@@ -220,14 +260,23 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   Future<void> _openCurrent() async {
     _userPaused = false;
     _openingStream = true;
+    if (mounted) {
+      setState(() {
+        _streamError = null;
+        _buffering = true;
+      });
+    }
     if (_isIOS) {
       if (_iosController.isAttached) {
-        await _iosController.open(_streamUrl);
+        await _iosController.open(
+          _streamUrl,
+          fallbackUrl: _fallbackStreamUrl,
+          headers: XtreamTvService.streamHeaders,
+        );
       }
       if (mounted) {
         setState(() {
           _playing = true;
-          _buffering = false;
         });
       }
       _openingStream = false;
@@ -309,6 +358,8 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     _bufferingSub?.cancel();
     _playingSub?.cancel();
     _pipSub?.cancel();
+    _iosErrorSub?.cancel();
+    if (_isIOS) _iosController.dispose();
     _controlsTimer?.cancel();
     _searchController.dispose();
     _restoreImageCacheLimits();
@@ -383,16 +434,59 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
                   ),
                   Positioned(
                     bottom: 22 + MediaQuery.paddingOf(context).bottom,
-                    left: 0,
-                    right: _showRail ? railWidth : 0,
-                    child: Center(
-                      child: _PlaybackButton(
-                        playing: _playing,
-                        onTap: () {
-                          _markInteraction();
-                          _togglePlay();
-                        },
-                      ),
+                    left: 12,
+                    right: (_showRail ? railWidth : 0) + 12,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (widget.variants.length > 1)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: widget.variants.map((variant) {
+                                  final active = variant.id == _current.id;
+                                  final label = _qualityLabel(variant.name);
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                                    child: ChoiceChip(
+                                      label: Text(
+                                        label,
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w800,
+                                          color: active ? Colors.white : Colors.white70,
+                                        ),
+                                      ),
+                                      selected: active,
+                                      selectedColor: AppColors.redBright.withOpacity(.75),
+                                      backgroundColor: Colors.black.withOpacity(.6),
+                                      side: BorderSide(
+                                        color: active
+                                            ? AppColors.redBright
+                                            : Colors.white.withOpacity(.18),
+                                      ),
+                                      visualDensity: VisualDensity.compact,
+                                      onSelected: (_) {
+                                        _markInteraction();
+                                        _switchChannel(variant);
+                                      },
+                                    ),
+                                  );
+                                }).toList(growable: false),
+                              ),
+                            ),
+                          ),
+                        _PlaybackButton(
+                          playing: _playing,
+                          onTap: () {
+                            _markInteraction();
+                            _togglePlay();
+                          },
+                        ),
+                      ],
                     ),
                   ),
                   if (_showRail)
@@ -437,13 +531,66 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     );
   }
 
+  String _qualityLabel(String name) {
+    final upper = name.toUpperCase();
+    for (final tag in const ['4K', 'UHD', 'FHD', '1080', 'HEVC', 'H265', 'HD', '720', 'SD']) {
+      if (upper.contains(tag)) return tag;
+    }
+    return name;
+  }
+
   Widget _buildVideo() {
     if (_isIOS) {
       return ColoredBox(
         color: Colors.black,
-        child: TvIosNativeVideo(
-          url: _streamUrl,
-          controller: _iosController,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            TvIosNativeVideo(
+              url: _streamUrl,
+              fallbackUrl: _fallbackStreamUrl,
+              headers: XtreamTvService.streamHeaders,
+              controller: _iosController,
+            ),
+            if (_buffering && _streamError == null)
+              const Center(
+                child: SizedBox(
+                  width: 36,
+                  height: 36,
+                  child: CircularProgressIndicator(strokeWidth: 3),
+                ),
+              ),
+            if (_streamError != null)
+              Center(
+                child: Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 28),
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(.82),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: Colors.white.withOpacity(.1)),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.error_outline_rounded, color: AppColors.redBright, size: 34),
+                      const SizedBox(height: 10),
+                      Text(
+                        _streamError!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton.icon(
+                        onPressed: _openCurrent,
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
         ),
       );
     }

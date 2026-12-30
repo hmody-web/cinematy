@@ -444,32 +444,71 @@ class _TvScreenState extends ConsumerState<TvScreen>
         .trim();
   }
 
-  Future<void> _loadInitial() async {
+  Future<void> _loadInitial({bool forceRefresh = false}) async {
     final serial = ++_requestSerial;
-    setState(() {
-      _loadingCategories = true;
-      _loadingChannels = true;
-      _error = null;
-    });
-    try {
-      final results = await Future.wait([
-        _service.getCategories(),
-        _service.getChannels(),
+
+    // Show cached categories & channels instantly (stale-while-revalidate)
+    // so the TV tab opens in milliseconds just like Cinema Max.
+    if (!forceRefresh && _categories.isEmpty && _allChannels.isEmpty) {
+      final cachedResults = await Future.wait([
+        _service.readCachedCategories(),
+        _service.readCachedChannels(),
       ]);
       if (!mounted || serial != _requestSerial) return;
+      final cachedCats = cachedResults[0] as List<TvCategory>;
+      final cachedChs = cachedResults[1] as List<TvChannel>;
+      if (cachedCats.isNotEmpty || cachedChs.isNotEmpty) {
+        setState(() {
+          if (cachedCats.isNotEmpty) _categories = cachedCats;
+          if (cachedChs.isNotEmpty) {
+            _allChannels = cachedChs;
+            _channels = _selectedCategory == null
+                ? cachedChs
+                : cachedChs
+                    .where((c) => c.categoryId == _selectedCategory)
+                    .toList(growable: false);
+          }
+          _loadingCategories = cachedCats.isEmpty;
+          _loadingChannels = cachedChs.isEmpty;
+          _error = null;
+        });
+      }
+    }
+
+    if (_categories.isEmpty && _allChannels.isEmpty) {
       setState(() {
-        _categories = results[0] as List<TvCategory>;
-        _channels = results[1] as List<TvChannel>;
-        _allChannels = results[1] as List<TvChannel>;
+        _loadingCategories = true;
+        _loadingChannels = true;
+        _error = null;
+      });
+    }
+
+    try {
+      final results = await Future.wait([
+        _service.getCategories(forceRefresh: forceRefresh),
+        _service.getChannels(forceRefresh: forceRefresh),
+      ]);
+      if (!mounted || serial != _requestSerial) return;
+      final cats = results[0] as List<TvCategory>;
+      final all = results[1] as List<TvChannel>;
+      setState(() {
+        _categories = cats;
+        _allChannels = all;
+        _channels = _selectedCategory == null
+            ? all
+            : all
+                .where((c) => c.categoryId == _selectedCategory)
+                .toList(growable: false);
         _loadingCategories = false;
         _loadingChannels = false;
+        _error = null;
       });
     } catch (e) {
       if (!mounted || serial != _requestSerial) return;
       setState(() {
         _loadingCategories = false;
         _loadingChannels = false;
-        _error = _friendlyError(e);
+        if (_allChannels.isEmpty) _error = _friendlyError(e);
       });
     }
   }
@@ -477,6 +516,21 @@ class _TvScreenState extends ConsumerState<TvScreen>
   Future<void> _selectCategory(String? id) async {
     if (_selectedCategory == id && !_loadingChannels) return;
     final serial = ++_requestSerial;
+    if (_allChannels.isNotEmpty) {
+      final filtered = id == null
+          ? _allChannels
+          : _allChannels
+              .where((c) => c.categoryId == id)
+              .toList(growable: false);
+      setState(() {
+        _selectedCategory = id;
+        _channels = filtered;
+        _loadingChannels = false;
+        _error = null;
+      });
+      return;
+    }
+
     setState(() {
       _selectedCategory = id;
       _loadingChannels = true;
@@ -532,7 +586,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
       appBar: const CinematyTopBar(section: 'التلفاز'),
       body: RefreshIndicator(
         onRefresh: () async {
-          await _loadInitial();
+          await _loadInitial(forceRefresh: true);
           if (!_settings.hideTvScoreboard) await _loadHero();
         },
         child: CustomScrollView(
@@ -661,10 +715,11 @@ class _TvScreenState extends ConsumerState<TvScreen>
                               .toList(growable: false);
                           Navigator.of(context).push(
                             CinematyPageRoute(
-                              builder: (_) => TvChannelGroupScreen(
+                              builder: (_) => TvPlayerScreen(
                                 channel: channel,
-                                variants: variants.isEmpty ? [channel] : variants,
-                                allChannels: _allChannels,
+                                channels: _channels.isNotEmpty ? _channels : _allChannels,
+                                variants: variants.length > 1 ? variants : const [],
+                                service: _service,
                               ),
                             ),
                           );

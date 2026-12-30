@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -8,15 +9,63 @@ class TvIosNativeVideoController {
   MethodChannel? _channel;
   bool _playing = true;
 
+  final StreamController<bool> _bufferingCtrl =
+      StreamController<bool>.broadcast();
+  final StreamController<bool> _playingCtrl =
+      StreamController<bool>.broadcast();
+  final StreamController<bool> _pipCtrl = StreamController<bool>.broadcast();
+  final StreamController<String?> _errorCtrl =
+      StreamController<String?>.broadcast();
+
+  Stream<bool> get bufferingStream => _bufferingCtrl.stream;
+  Stream<bool> get playingStream => _playingCtrl.stream;
+  Stream<bool> get pipStream => _pipCtrl.stream;
+  Stream<String?> get errorStream => _errorCtrl.stream;
+
   bool get isAttached => _channel != null;
   bool get isPlaying => _playing;
 
   void attach(int id) {
-    _channel = MethodChannel('cinematy/tv_native_player/$id');
+    final channel = MethodChannel('cinematy/tv_native_player/$id');
+    _channel = channel;
+    channel.setMethodCallHandler(_handleNativeEvent);
   }
 
-  Future<void> open(String url) async {
-    await _channel?.invokeMethod<void>('open', {'url': url});
+  Future<dynamic> _handleNativeEvent(MethodCall call) async {
+    switch (call.method) {
+      case 'buffering':
+        final value = call.arguments == true;
+        if (!_bufferingCtrl.isClosed) _bufferingCtrl.add(value);
+        break;
+      case 'playing':
+        final value = call.arguments == true;
+        _playing = value;
+        if (!_playingCtrl.isClosed) _playingCtrl.add(value);
+        break;
+      case 'pipChanged':
+        final value = call.arguments == true;
+        if (!_pipCtrl.isClosed) _pipCtrl.add(value);
+        break;
+      case 'error':
+        final msg = call.arguments?.toString();
+        if (!_errorCtrl.isClosed) _errorCtrl.add(msg);
+        break;
+    }
+    return null;
+  }
+
+  Future<void> open(
+    String url, {
+    String? fallbackUrl,
+    Map<String, String>? headers,
+  }) async {
+    if (!_errorCtrl.isClosed) _errorCtrl.add(null);
+    await _channel?.invokeMethod<void>('open', {
+      'url': url,
+      if (fallbackUrl != null && fallbackUrl.isNotEmpty)
+        'fallbackUrl': fallbackUrl,
+      if (headers != null && headers.isNotEmpty) 'headers': headers,
+    });
     _playing = true;
   }
 
@@ -37,16 +86,28 @@ class TvIosNativeVideoController {
   Future<void> stopPip() async {
     await _channel?.invokeMethod<void>('stopPiP');
   }
+
+  void dispose() {
+    _channel?.setMethodCallHandler(null);
+    _bufferingCtrl.close();
+    _playingCtrl.close();
+    _pipCtrl.close();
+    _errorCtrl.close();
+  }
 }
 
 class TvIosNativeVideo extends StatelessWidget {
   const TvIosNativeVideo({
     super.key,
     required this.url,
+    this.fallbackUrl,
+    this.headers,
     required this.controller,
   });
 
   final String url;
+  final String? fallbackUrl;
+  final Map<String, String>? headers;
   final TvIosNativeVideoController controller;
 
   @override
@@ -54,7 +115,12 @@ class TvIosNativeVideo extends StatelessWidget {
     if (kIsWeb || !Platform.isIOS) return const SizedBox.shrink();
     return UiKitView(
       viewType: 'cinematy/tv_native_player',
-      creationParams: {'url': url},
+      creationParams: <String, dynamic>{
+        'url': url,
+        if (fallbackUrl != null && fallbackUrl!.isNotEmpty)
+          'fallbackUrl': fallbackUrl,
+        if (headers != null && headers!.isNotEmpty) 'headers': headers,
+      },
       creationParamsCodec: const StandardMessageCodec(),
       onPlatformViewCreated: controller.attach,
     );

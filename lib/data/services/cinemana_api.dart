@@ -32,6 +32,8 @@ class CinemanaApi {
   ];
 
   final ApiDiskCache _cache = ApiDiskCache();
+  final Map<String, Dio> _dioPool = <String, Dio>{};
+  final Map<String, Future<dynamic>> _inFlightGets = <String, Future<dynamic>>{};
   final Map<String, String> _categoryFingerprints = <String, String>{};
   final Map<String, bool> _categoryFilterIgnoredCache = <String, bool>{};
   // أفلام التصنيفات الحقيقية القادمة داخل /categories نفسه.
@@ -50,20 +52,24 @@ class CinemanaApi {
   static const String _xtreamSeriesPrefix = 'xtream_series|';
   static const String _xtreamEpisodePrefix = 'xtream_episode|';
 
-  Dio _dioFor(String baseUrl) => Dio(
-        BaseOptions(
-          baseUrl: baseUrl,
-          connectTimeout: AppConfig.requestTimeout,
-          receiveTimeout: AppConfig.requestTimeout,
-          sendTimeout: AppConfig.requestTimeout,
-          headers: const {
-            'Accept': 'application/json, text/plain, */*',
-            'Accept-Language': 'ar-IQ,ar;q=0.9,en;q=0.4',
-            'User-Agent': 'Cinematy/1.0 (Flutter; Android/iOS)',
-            'Cache-Control': 'no-cache',
-          },
-          // بعض نسخ المصدر ترجع JSON مع Content-Type غير صحيح.
-          responseType: ResponseType.plain,
+  /// Reuse one Dio client per base URL to keep TCP/TLS connections alive and
+  /// avoid repeating expensive handshakes on every home-screen request.
+  Dio _dioFor(String baseUrl) => _dioPool.putIfAbsent(
+        baseUrl,
+        () => Dio(
+          BaseOptions(
+            baseUrl: baseUrl,
+            connectTimeout: const Duration(seconds: 7),
+            receiveTimeout: AppConfig.requestTimeout,
+            sendTimeout: const Duration(seconds: 7),
+            headers: const {
+              'Accept': 'application/json, text/plain, */*',
+              'Accept-Language': 'ar-IQ,ar;q=0.9,en;q=0.4',
+              'User-Agent': 'Cinematy/1.0 (Flutter; Android/iOS)',
+            },
+            // بعض نسخ المصدر ترجع JSON مع Content-Type غير صحيح.
+            responseType: ResponseType.plain,
+          ),
         ),
       );
 
@@ -85,38 +91,56 @@ class CinemanaApi {
       }
     }
 
-    Object? lastError;
-
-    for (final base in _contentBases) {
-      try {
-        final response = await _dioFor(base).get<dynamic>(
-          path,
-          queryParameters: query,
-        );
-        final data = _decodeResponse(response.data);
-        _debug('GET', '$base$path', response.statusCode ?? 0, data);
-
-        if (requireNonEmpty && !_hasUsefulData(data)) {
-          lastError = StateError('المصدر أعاد استجابة فارغة من $base$path');
-          continue;
-        }
-
-        await _cache.put(key, data);
-        return data;
-      } on DioException catch (error) {
-        lastError = error;
-        _debugError('GET', '$base$path', error);
-      } catch (error) {
-        lastError = error;
-        if (kDebugMode) {
-          debugPrint('[Cinematy API] GET $base$path -> $error');
-        }
-      }
+    // Deduplicate concurrent identical GET requests (e.g. homeFeed + newlyAdded
+    // both falling back to videoGroups during startup).
+    if (!refresh) {
+      final pending = _inFlightGets[key];
+      if (pending != null) return pending;
     }
 
-    throw StateError(
-      'فشل الاتصال بمصدر سينمانا عبر .cc و .com. آخر خطأ: ${_shortError(lastError)}',
-    );
+    Future<dynamic> execute() async {
+      Object? lastError;
+      for (final base in _contentBases) {
+        try {
+          final response = await _dioFor(base).get<dynamic>(
+            path,
+            queryParameters: query,
+          );
+          final data = _decodeResponse(response.data);
+          _debug('GET', '$base$path', response.statusCode ?? 0, data);
+
+          if (requireNonEmpty && !_hasUsefulData(data)) {
+            lastError = StateError('المصدر أعاد استجابة فارغة من $base$path');
+            continue;
+          }
+
+          unawaited(_cache.put(key, data));
+          return data;
+        } on DioException catch (error) {
+          lastError = error;
+          _debugError('GET', '$base$path', error);
+        } catch (error) {
+          lastError = error;
+          if (kDebugMode) {
+            debugPrint('[Cinematy API] GET $base$path -> $error');
+          }
+        }
+      }
+
+      throw StateError(
+        'فشل الاتصال بمصدر سينمانا عبر .cc و .com. آخر خطأ: ${_shortError(lastError)}',
+      );
+    }
+
+    final future = execute();
+    _inFlightGets[key] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightGets[key], future)) {
+        _inFlightGets.remove(key);
+      }
+    }
   }
 
   Future<dynamic> _postForm(
@@ -177,24 +201,32 @@ class CinemanaApi {
 
   Future<List<MediaItem>> homeHighlights({bool refresh = false}) async {
     final candidates = <MediaItem>[];
-    final errors = <Object>[];
+    Object? lastError;
 
-    for (final request in <Future<dynamic> Function()>[
-      () => _get(CinemanaRoutes.banner(0), refresh: refresh, requireNonEmpty: true),
-      () => _get(CinemanaRoutes.newlyVideos(0), refresh: refresh, requireNonEmpty: false),
-    ]) {
+    try {
+      final raw = await _get(
+        CinemanaRoutes.banner(0),
+        refresh: refresh,
+        requireNonEmpty: true,
+      );
+      candidates.addAll(_mediaList(raw));
+    } catch (error) {
+      lastError = error;
+      if (kDebugMode) debugPrint('[Cinematy API] homeHighlights banner: $error');
+    }
+
+    if (candidates.length < 5) {
       try {
-        final raw = await request();
-        candidates.addAll(_mediaList(raw));
-        if (candidates.length >= 5) break;
+        final sections = await homeSections(refresh: refresh);
+        candidates.addAll(sections.expand((e) => e.items));
       } catch (error) {
-        errors.add(error);
-        if (kDebugMode) debugPrint('[Cinematy API] homeHighlights: $error');
+        lastError = error;
+        if (kDebugMode) debugPrint('[Cinematy API] homeHighlights fallback: $error');
       }
     }
 
-    if (candidates.isEmpty && errors.length == 2) {
-      throw StateError('تعذر تحميل واجهة سينمانا: ${_shortError(errors.last)}');
+    if (candidates.isEmpty && lastError != null) {
+      throw StateError('تعذر تحميل واجهة سينمانا: ${_shortError(lastError)}');
     }
 
     return _unique(candidates).take(8).toList();
@@ -238,13 +270,16 @@ class CinemanaApi {
         ['lang_ar_title', 'ar_title', 'title', 'name'],
         fallback: 'مختارات',
       );
-      final media = await Future.wait(
-        nested.whereType<Map>().map((e) async {
-          final rawItem = Map<String, dynamic>.from(e);
-          final item = MediaItem.fromJson(rawItem);
-          return _repairHomeCardTitleFromDetails(item, rawItem, sectionTitle);
-        }),
-      );
+      // Extract titles synchronously from the home payload so startup never
+      // stalls behind dozens of per-card /allVideoInfo detail requests.
+      final media = nested
+          .whereType<Map>()
+          .map((e) {
+            final rawItem = Map<String, dynamic>.from(e);
+            final item = MediaItem.fromJson(rawItem);
+            return _extractHomeCardTitleFast(item, rawItem, sectionTitle);
+          })
+          .toList();
       media.removeWhere((e) => e.id.isEmpty);
       if (media.isEmpty) continue;
 
@@ -271,6 +306,62 @@ class CinemanaApi {
     return sections;
   }
 
+
+  MediaItem _extractHomeCardTitleFast(
+    MediaItem item,
+    Map<String, dynamic> raw,
+    String sectionTitle,
+  ) {
+    String normalized(String value) => value
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), ' ');
+
+    bool isBad(String value) {
+      final v = normalized(value);
+      final section = normalized(sectionTitle);
+      return v.isEmpty || v == 'بدون عنوان' || (section.isNotEmpty && v == section);
+    }
+
+    if (!isBad(item.title)) return item;
+
+    final direct = JsonUtils.string(raw, const [
+      'videoTitle', 'video_title',
+      'videoArTitle', 'video_ar_title',
+      'movieTitle', 'movie_title',
+      'seriesTitle', 'series_title',
+      'custom_ar_title', 'ar_title', 'arTitle',
+      'display_name', 'displayName',
+      'name', 'title',
+      'en_title', 'enTitle', 'videoEnTitle', 'lang_en_title',
+    ]).trim();
+    if (!isBad(direct)) return item.copyWith(title: direct);
+
+    for (final key in const ['videoInfo', 'video', 'media', 'item']) {
+      final nested = raw[key];
+      if (nested is! Map) continue;
+      final nestedMap = Map<String, dynamic>.from(nested);
+      final nestedTitle = JsonUtils.string(nestedMap, const [
+        'videoTitle', 'video_title',
+        'videoArTitle', 'video_ar_title',
+        'movieTitle', 'movie_title',
+        'seriesTitle', 'series_title',
+        'custom_ar_title', 'ar_title', 'arTitle',
+        'display_name', 'displayName',
+        'name', 'title',
+        'en_title', 'enTitle',
+      ]).trim();
+      if (!isBad(nestedTitle)) return item.copyWith(title: nestedTitle);
+    }
+
+    final cached = _homeCardTitleCache[item.id];
+    if (cached != null && !isBad(cached)) {
+      return item.copyWith(title: cached);
+    }
+    return item.title.trim().isNotEmpty && normalized(item.title) != normalized(sectionTitle)
+        ? item
+        : item.copyWith(title: '');
+  }
 
   Future<MediaItem> _repairHomeCardTitleFromDetails(
     MediaItem item,

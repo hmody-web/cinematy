@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/navigation/cinematy_page_route.dart';
@@ -17,9 +18,12 @@ import 'football_matches_service.dart';
 import 'mobile_match_hero.dart';
 import 'sports_match_hero_service.dart';
 import 'tv_channel_group_screen.dart';
+import 'tv_jiggle_widgets.dart';
 import 'tv_models.dart';
 import 'tv_player_screen.dart';
+import 'tv_preferences_store.dart';
 import 'tv_runtime_state.dart';
+import 'tv_smart_organizer.dart';
 import 'xtream_tv_service.dart';
 
 class TvScreen extends ConsumerStatefulWidget {
@@ -31,11 +35,14 @@ class TvScreen extends ConsumerStatefulWidget {
 
 class _TvScreenState extends ConsumerState<TvScreen>
     with AutomaticKeepAliveClientMixin {
+  static const String _kFavoritesFilterId = '__cinematy_favorites__';
+
   final XtreamTvService _service = XtreamTvService();
   final FootballMatchesService _matchesService = FootballMatchesService();
   final SportsMatchHeroService _heroService = SportsMatchHeroService();
   final TextEditingController _searchController = TextEditingController();
   final PageController _heroPageController = PageController();
+  final TvPreferencesStore _tvPrefs = TvPreferencesStore.instance;
 
   Timer? _searchDebounce;
   Timer? _heroRefreshTimer;
@@ -51,6 +58,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
   String? _error;
   String _query = '';
   int _requestSerial = 0;
+  bool _editMode = false;
 
   List<SportsMatchHeroData> _heroes = const [];
   final Set<String> _heroEnriching = <String>{};
@@ -70,6 +78,8 @@ class _TvScreenState extends ConsumerState<TvScreen>
     _settings = ref.read(appSettingsProvider);
     _lastTvProfileId = _settings.activeTvProfileId;
     _settings.addListener(_onSettingsChanged);
+    _tvPrefs.addListener(_onTvPrefsChanged);
+    unawaited(_tvPrefs.ensureLoaded());
     tvLivePlaybackActive.addListener(_onPlaybackStateChanged);
     _loadInitial();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -81,6 +91,10 @@ class _TvScreenState extends ConsumerState<TvScreen>
         setState(() => _heroLoading = false);
       }
     });
+  }
+
+  void _onTvPrefsChanged() {
+    if (mounted) setState(() {});
   }
 
   Duration get _heroRefreshInterval => _settings.lowEndLiveOptimization
@@ -138,6 +152,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
   @override
   void dispose() {
     _settings.removeListener(_onSettingsChanged);
+    _tvPrefs.removeListener(_onTvPrefsChanged);
     tvLivePlaybackActive.removeListener(_onPlaybackStateChanged);
     _searchDebounce?.cancel();
     _heroRefreshTimer?.cancel();
@@ -308,8 +323,6 @@ class _TvScreenState extends ConsumerState<TvScreen>
       return;
     }
 
-    // Prepare the next scoreboard while the current one is still visible.
-    // This keeps network/image work out of the actual page animation.
     final warmIndex = _nextHeroIndex();
     if (warmIndex != _heroIndex) {
       unawaited(_enrichHeroAt(warmIndex));
@@ -371,9 +384,6 @@ class _TvScreenState extends ConsumerState<TvScreen>
   TvChannel? _bestBroadcastMatch(List<TvChannel> channels, String broadcast) {
     if (channels.isEmpty || broadcast.trim().isEmpty) return null;
 
-    // IMPORTANT: resolve beIN against the *real* channels currently returned
-    // by this app's Xtream source. This also understands providers that put
-    // "beIN" only in the category while naming the stream simply "6 FHD".
     final broadcastIsBein = BeinChannelResolver.isBeinLabel(broadcast);
     final realBein = BeinChannelResolver.resolve(
       channels: channels,
@@ -382,9 +392,6 @@ class _TvScreenState extends ConsumerState<TvScreen>
       preferredVariant: _settings.lowEndLiveOptimization ? 'F' : 'N',
     );
     if (realBein != null) return realBein;
-
-    // If the scoreboard says beIN, never fall through to a generic same-number
-    // channel from another network. Keep searching real beIN rows only.
     if (broadcastIsBein) return null;
 
     final target = _channelIdentity(broadcast);
@@ -413,18 +420,6 @@ class _TvScreenState extends ConsumerState<TvScreen>
     return bestScore >= 44 ? best : null;
   }
 
-  bool _isBeinChannel(String value) {
-    final id = _channelIdentity(value).replaceAll(' ', '');
-    return id.contains('bein') || id.contains('beinsports');
-  }
-
-  String? _beinChannelNumber(String value) {
-    if (!_isBeinChannel(value)) return null;
-    final id = _channelIdentity(value);
-    final match = RegExp(r'(\d{1,2})').firstMatch(id);
-    return match?.group(1);
-  }
-
   String _channelIdentity(String value) {
     var prepared = value
         .replaceAll('إ', 'ا')
@@ -447,8 +442,6 @@ class _TvScreenState extends ConsumerState<TvScreen>
   Future<void> _loadInitial({bool forceRefresh = false}) async {
     final serial = ++_requestSerial;
 
-    // Show cached categories & channels instantly (stale-while-revalidate)
-    // so the TV tab opens in milliseconds just like Cinema Max.
     if (!forceRefresh && _categories.isEmpty && _allChannels.isEmpty) {
       final cachedResults = await Future.wait([
         _service.readCachedCategories(),
@@ -462,11 +455,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
           if (cachedCats.isNotEmpty) _categories = cachedCats;
           if (cachedChs.isNotEmpty) {
             _allChannels = cachedChs;
-            _channels = _selectedCategory == null
-                ? cachedChs
-                : cachedChs
-                    .where((c) => c.categoryId == _selectedCategory)
-                    .toList(growable: false);
+            _channels = _filterChannelsForSelected(cachedChs);
           }
           _loadingCategories = cachedCats.isEmpty;
           _loadingChannels = cachedChs.isEmpty;
@@ -494,11 +483,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
       setState(() {
         _categories = cats;
         _allChannels = all;
-        _channels = _selectedCategory == null
-            ? all
-            : all
-                .where((c) => c.categoryId == _selectedCategory)
-                .toList(growable: false);
+        _channels = _filterChannelsForSelected(all);
         _loadingCategories = false;
         _loadingChannels = false;
         _error = null;
@@ -513,18 +498,22 @@ class _TvScreenState extends ConsumerState<TvScreen>
     }
   }
 
+  List<TvChannel> _filterChannelsForSelected(List<TvChannel> source) {
+    if (_selectedCategory == null || _selectedCategory == _kFavoritesFilterId) {
+      return source;
+    }
+    return source
+        .where((c) => c.categoryId == _selectedCategory)
+        .toList(growable: false);
+  }
+
   Future<void> _selectCategory(String? id) async {
     if (_selectedCategory == id && !_loadingChannels) return;
     final serial = ++_requestSerial;
     if (_allChannels.isNotEmpty) {
-      final filtered = id == null
-          ? _allChannels
-          : _allChannels
-              .where((c) => c.categoryId == id)
-              .toList(growable: false);
       setState(() {
         _selectedCategory = id;
-        _channels = filtered;
+        _channels = _filterChannelsForSelected(_allChannels);
         _loadingChannels = false;
         _error = null;
       });
@@ -537,7 +526,9 @@ class _TvScreenState extends ConsumerState<TvScreen>
       _error = null;
     });
     try {
-      final channels = await _service.getChannels(categoryId: id);
+      final channels = await _service.getChannels(
+        categoryId: id == _kFavoritesFilterId ? null : id,
+      );
       if (!mounted || serial != _requestSerial) return;
       setState(() {
         _channels = channels;
@@ -559,9 +550,89 @@ class _TvScreenState extends ConsumerState<TvScreen>
     });
   }
 
-  List<TvChannel> get _visibleChannels {
-    if (_query.isEmpty) return _channels;
-    return _channels.where((e) => e.name.toLowerCase().contains(_query)).toList(growable: false);
+  List<TvGridEntry> get _gridEntries {
+    // When searching by text, return matching channels directly sorted with
+    // favorites first -> beIN 1..last -> rest.
+    if (_query.isNotEmpty) {
+      final matched = _channels
+          .where((e) => e.name.toLowerCase().contains(_query))
+          .toList(growable: false);
+      return TvSmartOrganizer.buildHomeEntries(
+        channels: matched,
+        categories: _categories,
+        prefs: _tvPrefs,
+        groupIntoFolders: false,
+      );
+    }
+
+    final entries = TvSmartOrganizer.buildHomeEntries(
+      channels: _channels,
+      categories: _categories,
+      prefs: _tvPrefs,
+      groupIntoFolders: true,
+    );
+
+    if (_selectedCategory == _kFavoritesFilterId) {
+      return entries.where((entry) {
+        if (entry.isFolder) {
+          return _tvPrefs.isFolderFavorite(entry.folder!.id);
+        }
+        return _tvPrefs.isChannelFavorite(entry.channel!.id);
+      }).toList(growable: false);
+    }
+
+    return entries;
+  }
+
+  Future<void> _handleHomeReorder(
+    String draggedId,
+    String targetId,
+    List<TvGridEntry> visibleEntries,
+  ) async {
+    final ids = visibleEntries.map((e) => e.entryId).toList(growable: true);
+    final fromIdx = ids.indexOf(draggedId);
+    final toIdx = ids.indexOf(targetId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return;
+    final moved = ids.removeAt(fromIdx);
+    ids.insert(toIdx, moved);
+    await _tvPrefs.saveHomeOrder(ids);
+  }
+
+  void _openChannel(TvChannel channel) {
+    final key = channel.groupKey;
+    final variants = _allChannels
+        .where((item) => item.groupKey == key)
+        .toList(growable: false);
+    final categoryById = <String, String>{
+      for (final c in _categories) c.id: c.name,
+    };
+    final orderedForRail = TvSmartOrganizer.sortChannelList(
+      channels: _channels.isNotEmpty ? _channels : _allChannels,
+      categoryById: categoryById,
+      prefs: _tvPrefs,
+    );
+    Navigator.of(context).push(
+      CinematyPageRoute(
+        builder: (_) => TvPlayerScreen(
+          channel: channel,
+          channels: orderedForRail,
+          variants: variants.length > 1 ? variants : const [],
+          service: _service,
+        ),
+      ),
+    );
+  }
+
+  void _openFolder(TvSmartFolder folder) {
+    Navigator.of(context).push(
+      CinematyPageRoute(
+        builder: (_) => TvChannelGroupScreen(
+          folder: folder,
+          allChannels: _allChannels,
+          categories: _categories,
+        ),
+      ),
+    );
   }
 
   String _friendlyError(Object error) {
@@ -575,12 +646,14 @@ class _TvScreenState extends ConsumerState<TvScreen>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final channels = _visibleChannels;
+    final entries = _gridEntries;
     final size = MediaQuery.sizeOf(context);
     final landscape = size.width > size.height;
     final heroHeight = landscape
         ? (size.height * .78).clamp(300.0, 520.0).toDouble()
         : (size.height * .64).clamp(430.0, 620.0).toDouble();
+    final favCount =
+        _tvPrefs.favoriteChannelIds.length + _tvPrefs.favoriteFolderIds.length;
 
     return Scaffold(
       appBar: const CinematyTopBar(section: 'التلفاز'),
@@ -618,7 +691,12 @@ class _TvScreenState extends ConsumerState<TvScreen>
               ),
             SliverToBoxAdapter(
               child: Padding(
-                padding: EdgeInsets.fromLTRB(kIsWeb ? 30 : 18, kIsWeb ? 24 : 8, kIsWeb ? 30 : 18, 12),
+                padding: EdgeInsets.fromLTRB(
+                  kIsWeb ? 30 : 18,
+                  kIsWeb ? 24 : 8,
+                  kIsWeb ? 30 : 18,
+                  12,
+                ),
                 child: _TvSearchField(
                   controller: _searchController,
                   onChanged: _onSearch,
@@ -639,6 +717,11 @@ class _TvScreenState extends ConsumerState<TvScreen>
                             selected: _selectedCategory == null,
                             onTap: () => _selectCategory(null),
                           ),
+                          _CategoryChip(
+                            title: favCount > 0 ? '★ المفضلة ($favCount)' : '★ المفضلة',
+                            selected: _selectedCategory == _kFavoritesFilterId,
+                            onTap: () => _selectCategory(_kFavoritesFilterId),
+                          ),
                           ..._categories.map(
                             (category) => _CategoryChip(
                               title: category.name,
@@ -650,7 +733,16 @@ class _TvScreenState extends ConsumerState<TvScreen>
                       ),
               ),
             ),
-            const SliverToBoxAdapter(child: SizedBox(height: 12)),
+            const SliverToBoxAdapter(child: SizedBox(height: 10)),
+            if (_editMode)
+              SliverToBoxAdapter(
+                child: TvReorderBanner(
+                  onDone: () => setState(() => _editMode = false),
+                  onReset: _tvPrefs.hasCustomHomeOrder
+                      ? () => unawaited(_tvPrefs.resetHomeOrder())
+                      : null,
+                ),
+              ),
             if (_error != null)
               SliverFillRemaining(
                 hasScrollBody: false,
@@ -661,7 +753,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
                 padding: EdgeInsets.fromLTRB(18, 4, 18, 130),
                 sliver: _ChannelSkeletonGrid(),
               )
-            else if (channels.isEmpty)
+            else if (entries.isEmpty)
               SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(
@@ -671,20 +763,27 @@ class _TvScreenState extends ConsumerState<TvScreen>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(
-                          Icons.live_tv_rounded,
+                          _selectedCategory == _kFavoritesFilterId
+                              ? Icons.star_outline_rounded
+                              : Icons.live_tv_rounded,
                           size: 48,
                           color: Colors.white.withOpacity(.18),
                         ),
                         const SizedBox(height: 12),
-                        const Text(
-                          'لا توجد قنوات',
-                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+                        Text(
+                          _selectedCategory == _kFavoritesFilterId
+                              ? 'لا توجد قنوات أو مجلدات مفضلة بعد'
+                              : 'لا توجد قنوات',
+                          style: const TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.w900),
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          _query.isEmpty
-                              ? 'هذا التصنيف لا يحتوي على قنوات.'
-                              : 'لا توجد قناة مطابقة لبحثك.',
+                          _selectedCategory == _kFavoritesFilterId
+                              ? 'اضغط على أيقونة النجمة داخل أي قناة أو مجلد لتثبيتها في الأعلى.'
+                              : _query.isEmpty
+                                  ? 'هذا التصنيف لا يحتوي على قنوات.'
+                                  : 'لا توجد قناة مطابقة لبحثك.',
                           textAlign: TextAlign.center,
                           style: TextStyle(color: Colors.white.withOpacity(.55)),
                         ),
@@ -695,42 +794,273 @@ class _TvScreenState extends ConsumerState<TvScreen>
               )
             else
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(kIsWeb ? 30 : 18, 4, kIsWeb ? 30 : 18, kIsWeb ? 48 : 130),
+                padding: EdgeInsets.fromLTRB(
+                  kIsWeb ? 30 : 18,
+                  4,
+                  kIsWeb ? 30 : 18,
+                  kIsWeb ? 48 : 130,
+                ),
                 sliver: SliverGrid(
                   gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
                     maxCrossAxisExtent: kIsWeb ? 300 : 220,
-                    mainAxisExtent: kIsWeb ? 200 : 154,
+                    mainAxisExtent: kIsWeb ? 204 : 162,
                     crossAxisSpacing: kIsWeb ? 18 : 12,
                     mainAxisSpacing: kIsWeb ? 18 : 12,
                   ),
                   delegate: SliverChildBuilderDelegate(
                     (context, index) {
-                      final channel = channels[index];
-                      return _ChannelCard(
-                        channel: channel,
-                        onTap: () {
-                          final key = channel.groupKey;
-                          final variants = _allChannels
-                              .where((item) => item.groupKey == key)
-                              .toList(growable: false);
-                          Navigator.of(context).push(
-                            CinematyPageRoute(
-                              builder: (_) => TvPlayerScreen(
-                                channel: channel,
-                                channels: _channels.isNotEmpty ? _channels : _allChannels,
-                                variants: variants.length > 1 ? variants : const [],
-                                service: _service,
-                              ),
-                            ),
-                          );
+                      final entry = entries[index];
+                      final childCard = entry.isFolder
+                          ? _SmartFolderCard(
+                              folder: entry.folder!,
+                              isFavorite:
+                                  _tvPrefs.isFolderFavorite(entry.folder!.id),
+                              editMode: _editMode,
+                              onTap: _editMode
+                                  ? null
+                                  : () => _openFolder(entry.folder!),
+                              onToggleFavorite: () {
+                                HapticFeedback.mediumImpact();
+                                unawaited(_tvPrefs
+                                    .toggleFolderFavorite(entry.folder!.id));
+                              },
+                            )
+                          : _ChannelCard(
+                              channel: entry.channel!,
+                              isFavorite:
+                                  _tvPrefs.isChannelFavorite(entry.channel!.id),
+                              editMode: _editMode,
+                              onTap: _editMode
+                                  ? null
+                                  : () => _openChannel(entry.channel!),
+                              onToggleFavorite: () {
+                                HapticFeedback.mediumImpact();
+                                unawaited(_tvPrefs
+                                    .toggleChannelFavorite(entry.channel!.id));
+                              },
+                            );
+
+                      return TvDraggableGridTile<String>(
+                        key: ValueKey(entry.entryId),
+                        itemId: entry.entryId,
+                        index: index,
+                        editMode: _editMode,
+                        onEnterEditMode: () {
+                          if (!_editMode) setState(() => _editMode = true);
                         },
+                        onReorder: (draggedId, targetId) {
+                          unawaited(
+                              _handleHomeReorder(draggedId, targetId, entries));
+                        },
+                        child: childCard,
                       );
                     },
-                    childCount: channels.length,
+                    childCount: entries.length,
                   ),
                 ),
               ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SmartFolderCard extends StatelessWidget {
+  const _SmartFolderCard({
+    required this.folder,
+    required this.isFavorite,
+    required this.editMode,
+    required this.onTap,
+    required this.onToggleFavorite,
+  });
+
+  final TvSmartFolder folder;
+  final bool isFavorite;
+  final bool editMode;
+  final VoidCallback? onTap;
+  final VoidCallback onToggleFavorite;
+
+  @override
+  Widget build(BuildContext context) {
+    final icons = folder.previewIcons;
+    return Material(
+      color: AppColors.surface,
+      borderRadius: BorderRadius.circular(20),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topRight,
+              end: Alignment.bottomLeft,
+              colors: [
+                folder.accentColor.withOpacity(.22),
+                AppColors.surface,
+                AppColors.surface,
+              ],
+            ),
+            border: Border.all(
+              color: isFavorite
+                  ? const Color(0xFFFBBF24).withOpacity(.55)
+                  : folder.accentColor.withOpacity(.28),
+              width: isFavorite ? 1.4 : 1.0,
+            ),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 30, 12, 48),
+                  child: icons.isNotEmpty
+                      ? GridView.builder(
+                          physics: const NeverScrollableScrollPhysics(),
+                          padding: EdgeInsets.zero,
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 2,
+                            mainAxisSpacing: 6,
+                            crossAxisSpacing: 6,
+                            childAspectRatio: 1.5,
+                          ),
+                          itemCount: icons.length.clamp(1, 4),
+                          itemBuilder: (_, i) => Container(
+                            padding: const EdgeInsets.all(4),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withOpacity(.28),
+                              borderRadius: BorderRadius.circular(9),
+                              border: Border.all(
+                                  color: Colors.white.withOpacity(.06)),
+                            ),
+                            child: CinematyNetworkImage(
+                              url: icons[i],
+                              fit: BoxFit.contain,
+                              memCacheWidth: 160,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                          ),
+                        )
+                      : Center(
+                          child: Icon(
+                            folder.icon,
+                            size: 40,
+                            color: folder.accentColor.withOpacity(.85),
+                          ),
+                        ),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                left: 8,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                  decoration: BoxDecoration(
+                    color: folder.accentColor.withOpacity(.92),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.folder_rounded,
+                          size: 10, color: Colors.white),
+                      const SizedBox(width: 4),
+                      Text(
+                        '${folder.channels.length}',
+                        style: const TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w900,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 6,
+                right: 6,
+                child: Material(
+                  color: Colors.black.withOpacity(.48),
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onToggleFavorite,
+                    child: Padding(
+                      padding: const EdgeInsets.all(5.5),
+                      child: Icon(
+                        isFavorite
+                            ? Icons.star_rounded
+                            : Icons.star_outline_rounded,
+                        size: 16,
+                        color: isFavorite
+                            ? const Color(0xFFFBBF24)
+                            : Colors.white70,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (editMode)
+                Positioned(
+                  bottom: 46,
+                  right: 8,
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: AppColors.redBright.withOpacity(.85),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(Icons.drag_indicator_rounded,
+                        size: 14, color: Colors.white),
+                  ),
+                ),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceHigh.withOpacity(.96),
+                    border: Border(
+                      top: BorderSide(color: Colors.white.withOpacity(.05)),
+                    ),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        folder.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 12, fontWeight: FontWeight.w900),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        isFavorite
+                            ? '★ مجلد مثبّت • ${folder.channels.length} قناة'
+                            : 'مجلد • ${folder.channels.length} قناة',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          color: isFavorite
+                              ? const Color(0xFFFBBF24)
+                              : Colors.white.withOpacity(.54),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -826,9 +1156,19 @@ class _CategoryChip extends StatelessWidget {
 }
 
 class _ChannelCard extends StatelessWidget {
-  const _ChannelCard({required this.channel, required this.onTap});
+  const _ChannelCard({
+    required this.channel,
+    required this.isFavorite,
+    required this.editMode,
+    required this.onTap,
+    required this.onToggleFavorite,
+  });
+
   final TvChannel channel;
-  final VoidCallback onTap;
+  final bool isFavorite;
+  final bool editMode;
+  final VoidCallback? onTap;
+  final VoidCallback onToggleFavorite;
 
   @override
   Widget build(BuildContext context) {
@@ -838,61 +1178,119 @@ class _ChannelCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(18, 12, 18, 42),
-                child: CinematyNetworkImage(
-                  url: channel.icon,
-                  fit: BoxFit.contain,
-                  memCacheWidth: 420,
-                  borderRadius: BorderRadius.circular(16),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(20),
+            border: isFavorite
+                ? Border.all(
+                    color: const Color(0xFFFBBF24).withOpacity(.55),
+                    width: 1.4,
+                  )
+                : null,
+          ),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 14, 18, 42),
+                  child: CinematyNetworkImage(
+                    url: channel.icon,
+                    fit: BoxFit.contain,
+                    memCacheWidth: 420,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
                 ),
               ),
-            ),
-            Positioned(
-              top: 10,
-              left: 10,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.red.withOpacity(.88),
-                  borderRadius: BorderRadius.circular(999),
+              Positioned(
+                top: 8,
+                left: 8,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7.5, vertical: 3.5),
+                  decoration: BoxDecoration(
+                    color: Colors.red.withOpacity(.88),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.circle, size: 6, color: Colors.white),
+                      SizedBox(width: 4),
+                      Text(
+                        'مباشر',
+                        style: TextStyle(
+                            fontSize: 8.5, fontWeight: FontWeight.w900),
+                      ),
+                    ],
+                  ),
                 ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.circle, size: 6, color: Colors.white),
-                    SizedBox(width: 5),
-                    Text(
-                      'مباشر',
-                      style: TextStyle(fontSize: 9, fontWeight: FontWeight.w900),
+              ),
+              Positioned(
+                top: 6,
+                right: 6,
+                child: Material(
+                  color: Colors.black.withOpacity(.48),
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onToggleFavorite,
+                    child: Padding(
+                      padding: const EdgeInsets.all(5.5),
+                      child: Icon(
+                        isFavorite
+                            ? Icons.star_rounded
+                            : Icons.star_outline_rounded,
+                        size: 16,
+                        color: isFavorite
+                            ? const Color(0xFFFBBF24)
+                            : Colors.white70,
+                      ),
                     ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
-                decoration: BoxDecoration(
-                  color: AppColors.surfaceHigh.withOpacity(.96),
-                  border: Border(top: BorderSide(color: Colors.white.withOpacity(.04))),
+              if (editMode)
+                Positioned(
+                  bottom: 42,
+                  right: 8,
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: AppColors.redBright.withOpacity(.85),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(Icons.drag_indicator_rounded,
+                        size: 14, color: Colors.white),
+                  ),
                 ),
-                child: Text(
-                  channel.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w900),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceHigh.withOpacity(.96),
+                    border: Border(
+                      top: BorderSide(
+                        color: isFavorite
+                            ? const Color(0xFFFBBF24).withOpacity(.32)
+                            : Colors.white.withOpacity(.04),
+                      ),
+                    ),
+                  ),
+                  child: Text(
+                    channel.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        fontSize: 12, fontWeight: FontWeight.w900),
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -912,7 +1310,8 @@ class _TvErrorState extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.live_tv_rounded, size: 50, color: Colors.white.withOpacity(.22)),
+            Icon(Icons.live_tv_rounded,
+                size: 50, color: Colors.white.withOpacity(.22)),
             const SizedBox(height: 14),
             const Text(
               'تعذر فتح التلفاز',
@@ -922,7 +1321,8 @@ class _TvErrorState extends StatelessWidget {
             Text(
               message,
               textAlign: TextAlign.center,
-              style: TextStyle(height: 1.6, color: Colors.white.withOpacity(.58)),
+              style:
+                  TextStyle(height: 1.6, color: Colors.white.withOpacity(.58)),
             ),
             const SizedBox(height: 16),
             FilledButton.icon(
@@ -966,7 +1366,7 @@ class _ChannelSkeletonGrid extends StatelessWidget {
     return SliverGrid(
       gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
         maxCrossAxisExtent: 220,
-        mainAxisExtent: 154,
+        mainAxisExtent: 162,
         crossAxisSpacing: 12,
         mainAxisSpacing: 12,
       ),
@@ -981,412 +1381,6 @@ class _ChannelSkeletonGrid extends StatelessWidget {
         ),
         childCount: 10,
       ),
-    );
-  }
-}
-
-
-class _TodayMatchesStrip extends StatelessWidget {
-  const _TodayMatchesStrip({
-    required this.matches,
-    required this.loading,
-    required this.error,
-    required this.onRetry,
-  });
-
-  final List<FootballMatch> matches;
-  final bool loading;
-  final String? error;
-  final Future<void> Function({bool silent}) onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    final hasLive = matches.any((m) => m.isLive);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
-            child: Row(
-              children: [
-                const Text(
-                  'مباريات اليوم',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
-                ),
-                if (hasLive) ...[
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: AppColors.redBright.withOpacity(.12),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: AppColors.redBright.withOpacity(.28)),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _LiveDot(),
-                        SizedBox(width: 5),
-                        Text('مباشر', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: AppColors.redBright)),
-                      ],
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          Directionality(
-            textDirection: TextDirection.rtl,
-            child: SizedBox(
-              height: 132,
-              child: loading
-                ? ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
-                    itemCount: 3,
-                    separatorBuilder: (_, __) => const SizedBox(width: 10),
-                    itemBuilder: (_, __) => Container(
-                      width: 238,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(.045),
-                        borderRadius: BorderRadius.circular(22),
-                        border: Border.all(color: Colors.white.withOpacity(.055)),
-                      ),
-                    ),
-                  )
-                : matches.isNotEmpty
-                    ? ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 18),
-                        physics: const BouncingScrollPhysics(),
-                        itemCount: matches.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 10),
-                        itemBuilder: (_, index) => _MatchCard(match: matches[index]),
-                      )
-                    : Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 18),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(.035),
-                            borderRadius: BorderRadius.circular(22),
-                            border: Border.all(color: Colors.white.withOpacity(.06)),
-                          ),
-                          child: Row(
-                            children: [
-                              const SizedBox(width: 16),
-                              Icon(
-                                error == null ? Icons.sports_soccer_rounded : Icons.cloud_off_rounded,
-                                color: Colors.white.withOpacity(.45),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Text(
-                                  error == null
-                                      ? 'لا توجد مباريات متاحة حالياً.'
-                                      : 'تعذر تحميل مباريات اليوم. اضغط لإعادة المحاولة.',
-                                  style: TextStyle(
-                                    color: Colors.white.withOpacity(.66),
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: 'إعادة المحاولة',
-                                onPressed: () => onRetry(silent: false),
-                                icon: const Icon(Icons.refresh_rounded),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                          ),
-                        ),
-                      ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _LiveDot extends StatelessWidget {
-  const _LiveDot();
-  @override
-  Widget build(BuildContext context) => Container(
-        width: 6,
-        height: 6,
-        decoration: const BoxDecoration(color: AppColors.redBright, shape: BoxShape.circle),
-      );
-}
-
-class _MatchCard extends StatelessWidget {
-  const _MatchCard({required this.match});
-  final FootballMatch match;
-
-  String _arabicLeagueName(String raw) {
-    final value = raw.trim();
-    if (value.isEmpty) return 'كرة القدم';
-    final name = value.toLowerCase();
-
-    if (name.contains('premier league') &&
-        (name.contains('england') || name == 'premier league' || name.contains('english'))) {
-      return 'الدوري الإنجليزي الممتاز';
-    }
-    if (name.contains('la liga') || name.contains('laliga') || name.contains('primera division')) {
-      return 'الدوري الإسباني';
-    }
-    if (name.contains('serie a') && (name.contains('ital') || name == 'serie a')) {
-      return 'الدوري الإيطالي';
-    }
-    if (name.contains('bundesliga')) return 'الدوري الألماني';
-    if (name.contains('ligue 1')) return 'الدوري الفرنسي';
-
-    if (name == 'rsl' ||
-        name.contains('saudi pro league') ||
-        name.contains('saudi professional league') ||
-        name.contains('saudi arabia pro league') ||
-        name.contains('saudi arabia - pro league') ||
-        name.contains('roshn saudi league') ||
-        name.contains('roshn saudi pro league') ||
-        name.contains('roshn league') ||
-        name.contains('roshn') ||
-        name.contains('دوري روشن') ||
-        name.contains('الدوري السعودي')) {
-      return 'دوري روشن السعودي';
-    }
-    if (name.contains('iraq stars league') ||
-        name.contains('iraqi stars league') ||
-        name.contains('iraq premier league') ||
-        name.contains('iraqi premier league') ||
-        name.contains('دوري نجوم العراق')) {
-      return 'دوري نجوم العراق';
-    }
-    // CAF Champions League is intentionally not part of this scoreboard.
-    if (name.contains('afc champions league elite')) return 'دوري أبطال آسيا للنخبة';
-    if (name.contains('afc champions league two')) return 'دوري أبطال آسيا 2';
-    if (name.contains('afc champions league')) return 'دوري أبطال آسيا';
-    if (name.contains('uefa champions league') ||
-        name.contains('europe champions league') ||
-        name.contains('european champions league')) {
-      return 'دوري أبطال أوروبا';
-    }
-
-    if (name.contains('afc asian cup') ||
-        name == 'asian cup' ||
-        name.contains('asian cup qualification') ||
-        name.contains('asian cup qualifier')) {
-      return name.contains('qualif') ? 'تصفيات كأس آسيا' : 'كأس آسيا';
-    }
-    if (name.contains('arabian gulf cup') ||
-        name.contains('gulf cup') ||
-        name.contains('khaleeji') ||
-        name.contains('خليجي')) {
-      return 'كأس الخليج العربي';
-    }
-    if (name.contains('africa cup of nations') ||
-        name.contains('african cup of nations') ||
-        name.contains('afcon')) {
-      return name.contains('qualif') ? 'تصفيات كأس أمم أفريقيا' : 'كأس أمم أفريقيا';
-    }
-
-    if (name.contains('fifa world cup') || name == 'world cup') {
-      return name.contains('qualif') ? 'تصفيات كأس العالم' : 'كأس العالم';
-    }
-    if (name.contains('world cup qualification') || name.contains('world cup qualifier')) {
-      return 'تصفيات كأس العالم';
-    }
-    if (name.contains('uefa euro') || name == 'euro' || name.contains('european championship')) {
-      return name.contains('qualif') ? 'تصفيات كأس أمم أوروبا' : 'كأس أمم أوروبا';
-    }
-    if (name.contains('copa america')) return 'كوبا أمريكا';
-    if (name.contains('uefa nations league')) return 'دوري الأمم الأوروبية';
-    if (name.contains('concacaf nations league')) return 'دوري أمم الكونكاكاف';
-    if (name.contains('friendly') || name.contains('international friendly')) return 'مباراة دولية ودية';
-
-    if (name == 'mls' || name.contains('major league soccer') || name.contains('usa mls')) {
-      return 'الدوري الأمريكي';
-    }
-
-    return value;
-  }
-
-  String _timeLabel(BuildContext context) {
-    if (match.isLive) {
-      final minute = match.minute;
-      return minute == null ? 'مباشر' : "$minute′";
-    }
-    if (match.isFinished) return 'انتهت';
-    if (match.status == FootballMatchStatus.postponed) return 'مؤجلة';
-    final date = match.startsAt;
-    if (date == null) return 'قريباً';
-    return TimeOfDay.fromDateTime(date).format(context);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final showScore = match.isLive || match.isFinished ||
-        (match.homeScore != null && match.awayScore != null);
-    return Container(
-      width: 238,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(22),
-        gradient: LinearGradient(
-          begin: Alignment.topRight,
-          end: Alignment.bottomLeft,
-          stops: const [0.0, .48, 1.0],
-          colors: match.isLive
-              ? [
-                  const Color(0xFF321014),
-                  const Color(0xFF17090B),
-                  const Color(0xFF09090B),
-                ]
-              : [
-                  const Color(0xFF230D10),
-                  const Color(0xFF130A0C),
-                  const Color(0xFF09090B),
-                ],
-        ),
-        border: Border.all(
-          color: match.isLive
-              ? AppColors.redBright.withOpacity(.34)
-              : AppColors.redBright.withOpacity(.13),
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(.30),
-            blurRadius: 24,
-            offset: const Offset(0, 10),
-          ),
-          BoxShadow(
-            color: AppColors.redBright.withOpacity(match.isLive ? .10 : .045),
-            blurRadius: 22,
-            spreadRadius: -8,
-            offset: const Offset(6, -4),
-          ),
-        ],
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(21),
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(14, 11, 14, 12),
-          decoration: BoxDecoration(
-            gradient: RadialGradient(
-              center: const Alignment(.82, -.88),
-              radius: 1.18,
-              colors: [
-                AppColors.redBright.withOpacity(match.isLive ? .13 : .065),
-                AppColors.redBright.withOpacity(.018),
-                Colors.transparent,
-              ],
-              stops: const [0.0, .42, 1.0],
-            ),
-          ),
-          child: Column(
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Row(
-                  children: [
-                    if (match.leagueLogo.isNotEmpty) ...[
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(5),
-                        child: Image.network(
-                          match.leagueLogo,
-                          width: 18,
-                          height: 18,
-                          fit: BoxFit.contain,
-                          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                    ],
-                    Expanded(
-                      child: Text(
-                        _arabicLeagueName(match.league),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.white.withOpacity(.48)),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                _timeLabel(context),
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w900,
-                  color: match.isLive ? AppColors.redBright : Colors.white.withOpacity(.76),
-                ),
-              ),
-            ],
-          ),
-          const Spacer(),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(child: _MatchTeam(name: match.homeName, logo: match.homeLogo)),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: showScore
-                    ? Text(
-                        '${match.awayScore ?? 0}  -  ${match.homeScore ?? 0}',
-                        textDirection: TextDirection.ltr,
-                        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: .4),
-                      )
-                    : Text(
-                        'VS',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900, color: Colors.white.withOpacity(.28)),
-                      ),
-              ),
-              Expanded(child: _MatchTeam(name: match.awayName, logo: match.awayLogo)),
-            ],
-          ),
-          const Spacer(),
-        ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _MatchTeam extends StatelessWidget {
-  const _MatchTeam({required this.name, required this.logo});
-  final String name;
-  final String logo;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SizedBox(
-          width: 36,
-          height: 36,
-          child: logo.isEmpty
-              ? Icon(Icons.shield_rounded, size: 30, color: Colors.white.withOpacity(.28))
-              : ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: CinematyNetworkImage(
-                    url: logo,
-                    fit: BoxFit.contain,
-                  ),
-                ),
-        ),
-        const SizedBox(height: 7),
-        Text(
-          name,
-          textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800),
-        ),
-      ],
     );
   }
 }

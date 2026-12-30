@@ -56,7 +56,7 @@ class BeinChannelResolver {
       // e.g. beIN 6 (N), beIN 6 (G), beIN 6 (F). Normal devices prefer
       // N and, within N, the 4K row. Low-end optimization prefers F + HD.
       final requestedVariant = preferredVariant.trim().toUpperCase();
-      final variant = _streamVariant(<String>[
+      final variant = streamVariant(<String>[
         channel.name,
         channel.epgChannelId ?? '',
         categoryName,
@@ -115,8 +115,9 @@ class BeinChannelResolver {
     return best;
   }
 
-
-  static String? _streamVariant(List<String> values) {
+  /// Extracts the beIN feed variant tag (`N`, `G`, or `F`) if present in the
+  /// channel name, EPG ID, or category name (e.g. `beIN 1 (G)`, `beIN [F]`, `beIN - N`).
+  static String? streamVariant(List<String> values) {
     for (final raw in values) {
       if (raw.trim().isEmpty) continue;
       // Match only a standalone feed marker so the F in FHD is never treated

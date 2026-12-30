@@ -32,7 +32,7 @@ import UIKit
       try session.setCategory(.playback, mode: .moviePlayback, options: [])
       try session.setActive(true)
     } catch {
-      // Playback can still start; AVPlayer will retry audio-session activation.
+      // AVPlayer retries audio-session activation when playback begins.
     }
   }
 }
@@ -91,13 +91,18 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
   private let player = AVPlayer()
   private var pipController: AVPictureInPictureController?
   private var channel: FlutterMethodChannel?
+
   private var currentURL: String = ""
+  private var currentFallbackURL: String?
+  private var currentHeaders: [String: String] = [:]
+  private var didTryFallback = false
+  private var currentItemGeneration = 0
+
   private var fallbackWorkItem: DispatchWorkItem?
   private var itemStatusObservation: NSKeyValueObservation?
+  private var timeControlObservation: NSKeyValueObservation?
   private var frameProbeTimer: Timer?
   private var videoOutput: AVPlayerItemVideoOutput?
-  private var didTryHlsForCurrentURL = false
-  private var currentItemGeneration = 0
 
   init(
     frame: CGRect,
@@ -110,7 +115,25 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
 
     container.playerLayer.player = player
     player.actionAtItemEnd = .none
-    player.automaticallyWaitsToMinimizeStalling = true
+    // Start live playback quickly instead of stalling on large initial buffers.
+    player.automaticallyWaitsToMinimizeStalling = false
+
+    timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+      guard let self else { return }
+      DispatchQueue.main.async {
+        switch player.timeControlStatus {
+        case .waitingToPlayAtSpecifiedRate:
+          self.emit("buffering", true)
+        case .playing:
+          self.emit("buffering", false)
+          self.emit("playing", true)
+        case .paused:
+          self.emit("playing", false)
+        @unknown default:
+          break
+        }
+      }
+    }
 
     if AVPictureInPictureController.isPictureInPictureSupported(),
        let controller = AVPictureInPictureController(playerLayer: container.playerLayer) {
@@ -140,7 +163,9 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
           result(FlutterError(code: "bad_url", message: "Missing URL", details: nil))
           return
         }
-        self.open(url)
+        let fallback = body["fallbackUrl"] as? String
+        let headers = body["headers"] as? [String: String] ?? [:]
+        self.open(url, fallbackURL: fallback, headers: headers)
         result(nil)
       case "play":
         self.player.play()
@@ -162,7 +187,9 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     }
 
     if let url = args?["url"] as? String {
-      open(url)
+      let fallback = args?["fallbackUrl"] as? String
+      let headers = args?["headers"] as? [String: String] ?? [:]
+      open(url, fallbackURL: fallback, headers: headers)
     }
   }
 
@@ -170,6 +197,7 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     fallbackWorkItem?.cancel()
     frameProbeTimer?.invalidate()
     itemStatusObservation?.invalidate()
+    timeControlObservation?.invalidate()
     channel?.setMethodCallHandler(nil)
     player.pause()
     player.replaceCurrentItem(with: nil)
@@ -179,36 +207,58 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     container
   }
 
-  private func open(_ urlString: String) {
+  private func emit(_ method: String, _ value: Any?) {
+    DispatchQueue.main.async { [weak self] in
+      self?.channel?.invokeMethod(method, arguments: value)
+    }
+  }
+
+  private func open(_ urlString: String, fallbackURL: String?, headers: [String: String]) {
     currentURL = urlString
-    didTryHlsForCurrentURL = false
+    currentFallbackURL = fallbackURL
+    currentHeaders = headers
+    didTryFallback = false
     currentItemGeneration += 1
+
     fallbackWorkItem?.cancel()
     frameProbeTimer?.invalidate()
     itemStatusObservation?.invalidate()
 
-    guard let url = URL(string: urlString) else { return }
-    let item = makePlayerItem(url: url)
+    emit("buffering", true)
+    emit("error", nil)
+
+    guard let url = URL(string: urlString) else {
+      emit("buffering", false)
+      emit("error", "رابط القناة غير صالح")
+      return
+    }
+
+    let item = makePlayerItem(url: url, headers: headers)
     observe(item, originalURL: urlString, generation: currentItemGeneration)
     player.replaceCurrentItem(with: item)
     player.play()
   }
 
-  private func makePlayerItem(url: URL) -> AVPlayerItem {
-    let asset = AVURLAsset(url: url)
+  private func makePlayerItem(url: URL, headers: [String: String]) -> AVPlayerItem {
+    var effectiveHeaders = headers
+    if effectiveHeaders["User-Agent"] == nil {
+      effectiveHeaders["User-Agent"] = "Cinematy/1.0 (iOS IPTV)"
+    }
+    let asset = AVURLAsset(
+      url: url,
+      options: ["AVURLAssetHTTPHeaderFieldsKey": effectiveHeaders]
+    )
     let item = AVPlayerItem(asset: asset)
 
-    // Keep a video output attached so we can verify that iOS is actually
-    // producing decoded video frames. This catches the common IPTV case in
-    // which AVPlayer reports readyToPlay and audio works, but an HEVC video
-    // track inside a raw MPEG-TS never produces a visible frame.
+    // Attach video output so we can catch audio-only HEVC/TS feeds fast.
     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
       kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
     ])
     item.add(output)
     videoOutput = output
 
-    item.preferredForwardBufferDuration = 6.0
+    // Shorter forward buffer = much faster channel zapping.
+    item.preferredForwardBufferDuration = 2.0
     item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
     return item
   }
@@ -218,28 +268,33 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
       guard let self, generation == self.currentItemGeneration else { return }
 
       if item.status == .failed {
-        self.tryHlsFallback(originalURL)
+        if !self.tryFallback(reason: item.error?.localizedDescription) {
+          self.emit("buffering", false)
+          self.emit("error", "تعذر تشغيل هذه القناة حالياً. جرّب جودة أخرى أو إعادة المحاولة.")
+        }
         return
       }
 
       if item.status == .readyToPlay {
+        self.emit("buffering", false)
         self.startDecodedFrameProbe(for: item, originalURL: originalURL, generation: generation)
       }
     }
 
-    // Some Xtream panels expose both .ts and .m3u8 but AVPlayer may remain in
-    // unknown state for a raw transport stream. Try the HLS form only when the
-    // first item never becomes ready; successful direct playback is untouched.
+    // Don't leave the user staring at a black screen: switch to fallback after 3.0s if not ready.
     let work = DispatchWorkItem { [weak self, weak item] in
       guard let self, let item,
             generation == self.currentItemGeneration,
             self.currentURL == originalURL else { return }
       if item.status != .readyToPlay {
-        self.tryHlsFallback(originalURL)
+        if !self.tryFallback(reason: "timeout") {
+          self.emit("buffering", false)
+          self.emit("error", "انتهت مهلة الاتصال بالبث المباشر.")
+        }
       }
     }
     fallbackWorkItem = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
   }
 
   private func startDecodedFrameProbe(
@@ -252,15 +307,12 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     let tracks = item.asset.tracks(withMediaType: .video)
     let hasVideoTrack = !tracks.isEmpty
     let isHEVC = tracks.contains(where: isHevcTrack)
-    let isRawTransportStream = isTransportStreamURL(originalURL)
+    let isRawTS = URL(string: originalURL)?.pathExtension.lowercased() == "ts"
 
-    // A normal H.264/HLS item that exposes video is already on the happy path.
-    // Probe HEVC explicitly, and also probe raw TS streams because some panels
-    // hide the codec details even though the symptom is still audio-only.
-    guard isHEVC || isRawTransportStream || !hasVideoTrack else { return }
+    guard isHEVC || isRawTS || !hasVideoTrack else { return }
 
     var attempts = 0
-    let maxAttempts = 14 // ~3.5 seconds after readyToPlay.
+    let maxAttempts = 10 // ~2.5s after readyToPlay.
     frameProbeTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self, weak item] timer in
       guard let self, let item,
             generation == self.currentItemGeneration,
@@ -280,11 +332,7 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
 
       if attempts >= maxAttempts {
         timer.invalidate()
-        // If AVPlayer has audio/ready state but no decoded video frames, the
-        // HLS rendition is often the same HEVC stream packaged in the form iOS
-        // expects. Switching packaging is lossless: no transcoding and no
-        // quality reduction.
-        self.tryHlsFallback(originalURL, forceForAudioOnlyVideo: true)
+        _ = self.tryFallback(reason: "no_video_frames")
       }
     }
   }
@@ -307,38 +355,43 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     return result
   }
 
-  private func isTransportStreamURL(_ urlString: String) -> Bool {
-    guard let url = URL(string: urlString) else { return false }
-    return url.pathExtension.lowercased() == "ts"
-  }
-
-  private func hlsVariant(of urlString: String) -> String? {
+  private func alternateStreamURL(of urlString: String) -> String? {
     guard var components = URLComponents(string: urlString) else { return nil }
     let path = components.path
-    guard (path as NSString).pathExtension.lowercased() == "ts" else { return nil }
-    components.path = (path as NSString).deletingPathExtension + ".m3u8"
-    return components.string
+    let ext = (path as NSString).pathExtension.lowercased()
+    if ext == "ts" {
+      components.path = (path as NSString).deletingPathExtension + ".m3u8"
+      return components.string
+    } else if ext == "m3u8" {
+      components.path = (path as NSString).deletingPathExtension + ".ts"
+      return components.string
+    }
+    return nil
   }
 
-  private func tryHlsFallback(_ originalURL: String, forceForAudioOnlyVideo: Bool = false) {
-    guard currentItemGeneration > 0,
-          currentURL == originalURL || forceForAudioOnlyVideo,
-          !didTryHlsForCurrentURL,
-          let hls = hlsVariant(of: originalURL) else { return }
+  @discardableResult
+  private func tryFallback(reason: String?) -> Bool {
+    guard !didTryFallback else { return false }
+    let nextURL = currentFallbackURL ?? alternateStreamURL(of: currentURL)
+    guard let target = nextURL, target != currentURL, let url = URL(string: target) else {
+      return false
+    }
 
-    didTryHlsForCurrentURL = true
-    currentURL = hls
+    didTryFallback = true
+    currentURL = target
     currentItemGeneration += 1
     let generation = currentItemGeneration
+
     fallbackWorkItem?.cancel()
     frameProbeTimer?.invalidate()
     itemStatusObservation?.invalidate()
 
-    guard let url = URL(string: hls) else { return }
-    let item = makePlayerItem(url: url)
-    observe(item, originalURL: hls, generation: generation)
+    emit("buffering", true)
+    let item = makePlayerItem(url: url, headers: currentHeaders)
+    observe(item, originalURL: target, generation: generation)
     player.replaceCurrentItem(with: item)
     player.play()
+    return true
   }
 
   private func startPictureInPicture() {
@@ -350,9 +403,7 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
     if controller.isPictureInPicturePossible {
       controller.startPictureInPicture()
     } else {
-      // Give AVPlayerLayer one frame to become PiP-eligible when the user exits
-      // immediately after opening a channel.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak controller] in
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak controller] in
         guard let controller,
               controller.isPictureInPicturePossible,
               !controller.isPictureInPictureActive
@@ -360,6 +411,25 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
         controller.startPictureInPicture()
       }
     }
+  }
+
+  func pictureInPictureControllerDidStartPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    emit("pipChanged", true)
+  }
+
+  func pictureInPictureControllerDidStopPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    emit("pipChanged", false)
+  }
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    failedToStartPictureInPictureWithError error: Error
+  ) {
+    emit("pipChanged", false)
   }
 
   func pictureInPictureController(

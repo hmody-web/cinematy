@@ -42,9 +42,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void initState() {
     super.initState();
     _scrollController.addListener(_handleScroll);
-    _sourceRefreshTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+    // Refresh silently every 10 minutes without wiping cached data so the
+    // home screen stays instant instead of flashing empty skeletons.
+    _sourceRefreshTimer = Timer.periodic(const Duration(minutes: 10), (_) {
       if (!mounted) return;
-      ref.read(apiProvider).clearApiCache();
       ref.invalidate(homeFeedProvider);
       ref.invalidate(categoriesProvider);
     });
@@ -1035,21 +1036,25 @@ class _CollectionsRail extends StatelessWidget {
       );
 }
 
-class _CollectionCard extends StatefulWidget {
+class _CollectionCard extends ConsumerStatefulWidget {
   const _CollectionCard({required this.section, required this.onTap});
   final MediaSection section;
   final VoidCallback onTap;
 
   @override
-  State<_CollectionCard> createState() => _CollectionCardState();
+  ConsumerState<_CollectionCard> createState() => _CollectionCardState();
 }
 
-class _CollectionCardState extends State<_CollectionCard> {
+class _CollectionCardState extends ConsumerState<_CollectionCard> {
   bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
-    final preview = widget.section.items.isEmpty ? null : widget.section.items.first;
+    final lazyItems = widget.section.items.isNotEmpty
+        ? widget.section.items
+        : ref.watch(collectionPreviewProvider(widget.section.id)).asData?.value ??
+            const <MediaItem>[];
+    final preview = lazyItems.isEmpty ? null : lazyItems.first;
     final image = preview == null
         ? ''
         : (preview.backdropUrl.isNotEmpty ? preview.backdropUrl : preview.posterUrl);

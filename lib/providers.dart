@@ -115,31 +115,9 @@ final homeFeedProvider = FutureProvider<HomeFeed>((ref) async {
     _preferredCollections,
   );
 
-  // Collection metadata can arrive without embedded videos. Load a tiny
-  // preview for the first collections so the home "المجموعات" cards use real
-  // Cinemana artwork. The full collection is still loaded only after opening.
-  final previewCount = collections.length.clamp(0, 10).toInt();
-  if (previewCount > 0) {
-    final previews = await Future.wait(
-      collections.take(previewCount).map((section) async {
-        if (section.items.isNotEmpty) return section;
-        try {
-          final items = await api.collectionVideos(section.id);
-          return MediaSection(
-            id: section.id,
-            title: section.title,
-            items: items.take(6).toList(),
-          );
-        } catch (_) {
-          return section;
-        }
-      }),
-    );
-    collections = <MediaSection>[
-      ...previews,
-      ...collections.skip(previewCount),
-    ];
-  }
+  // Return home feed immediately without blocking on 10 separate
+  // collectionVideos() requests. Each collection card fetches its artwork
+  // lazily via collectionPreviewProvider when rendered.
 
   return HomeFeed(
     highlights: results[0] as List<MediaItem>,
@@ -147,6 +125,18 @@ final homeFeedProvider = FutureProvider<HomeFeed>((ref) async {
     sections: groups,
     collections: collections,
   );
+});
+
+final collectionPreviewProvider =
+    FutureProvider.family<List<MediaItem>, String>((ref, collectionId) async {
+  final id = collectionId.trim();
+  if (id.isEmpty) return const <MediaItem>[];
+  try {
+    final items = await ref.read(apiProvider).collectionVideos(id);
+    return items.take(4).toList(growable: false);
+  } catch (_) {
+    return const <MediaItem>[];
+  }
 });
 
 final categoriesProvider = FutureProvider<List<MediaCategory>>((ref) => ref.read(apiProvider).categories());

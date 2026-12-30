@@ -242,7 +242,7 @@ private final class CinematyTvPlayerView: NSObject, FlutterPlatformView, AVPictu
   private func makePlayerItem(url: URL, headers: [String: String]) -> AVPlayerItem {
     var effectiveHeaders = headers
     if effectiveHeaders["User-Agent"] == nil {
-      effectiveHeaders["User-Agent"] = "Cinematy/1.0 (iOS IPTV)"
+      effectiveHeaders["User-Agent"] = "VLC/3.0.20 LibVLC/3.0.20"
     }
     let asset = AVURLAsset(
       url: url,

@@ -55,14 +55,17 @@ class XtreamTvService {
                 connectTimeout: const Duration(seconds: 8),
                 receiveTimeout: const Duration(seconds: 15),
                 sendTimeout: const Duration(seconds: 8),
-                responseType: ResponseType.json,
+                // Many Xtream servers behind Cloudflare return application/octet-stream
+                // instead of application/json. Read as plain text and decode safely.
+                responseType: ResponseType.plain,
                 headers: streamHeaders,
               ),
             );
 
+  // Standard IPTV/VLC User-Agent accepted by Xtream panels and Cloudflare.
   static const Map<String, String> streamHeaders = <String, String>{
-    'Accept': 'application/json, text/plain, */*',
-    'User-Agent': 'Cinematy/1.0 (iOS/Android IPTV)',
+    'Accept': '*/*',
+    'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
   };
 
   TvSourceConfig config;
@@ -109,8 +112,9 @@ class XtreamTvService {
     );
   }
 
-  String get _endpoint =>
-      '${config.server.replaceAll(RegExp(r'/+$'), '')}/player_api.php';
+  String get _base => config.server.replaceAll(RegExp(r'/+$'), '');
+
+  String get _endpoint => '$_base/player_api.php';
 
   Map<String, dynamic> _query(String action, [Map<String, dynamic>? extra]) => {
         'username': config.username,
@@ -118,6 +122,20 @@ class XtreamTvService {
         'action': action,
         ...?extra,
       };
+
+  static dynamic _decodeBody(dynamic data) {
+    if (data is List || data is Map) return data;
+    if (data is String) {
+      final trimmed = data.trim();
+      if (trimmed.isEmpty) return const <dynamic>[];
+      try {
+        return jsonDecode(trimmed);
+      } catch (_) {
+        return const <dynamic>[];
+      }
+    }
+    return data;
+  }
 
   Future<File?> _cacheFile(String kind) async {
     if (kIsWeb) return null;
@@ -177,7 +195,7 @@ class XtreamTvService {
   }
 
   List<TvCategory> _parseCategories(dynamic data) {
-    final list = _asList(data);
+    final list = _asList(_decodeBody(data));
     final parsed = list
         .whereType<Map>()
         .map((e) => TvCategory.fromJson(Map<String, dynamic>.from(e)))
@@ -187,7 +205,7 @@ class XtreamTvService {
   }
 
   List<TvChannel> _parseChannels(dynamic data) {
-    final list = _asList(data);
+    final list = _asList(_decodeBody(data));
     final parsed = list
         .whereType<Map>()
         .map((e) => TvChannel.fromJson(Map<String, dynamic>.from(e)))
@@ -200,7 +218,8 @@ class XtreamTvService {
     final file = await _cacheFile(kind);
     if (file == null) return;
     try {
-      await file.writeAsString(jsonEncode(data), flush: false);
+      final decoded = _decodeBody(data);
+      await file.writeAsString(jsonEncode(decoded), flush: false);
     } catch (_) {}
   }
 
@@ -251,8 +270,6 @@ class XtreamTvService {
     final isAll = categoryId == null || categoryId.isEmpty;
     final memKey = '${config.cacheNamespace}|all';
 
-    // Always filter locally from cached full channel list when available for
-    // instant category switching (zero spinner!).
     if (!forceRefresh && !isAll) {
       final cachedAll = _memoryChannels[memKey];
       if (cachedAll != null && cachedAll.isNotEmpty) {
@@ -305,7 +322,7 @@ class XtreamTvService {
       _endpoint,
       queryParameters: _query('get_series'),
     );
-    return _asList(response.data)
+    return _asList(_decodeBody(response.data))
         .whereType<Map>()
         .map((e) => Map<String, dynamic>.from(e))
         .toList(growable: false);
@@ -319,7 +336,7 @@ class XtreamTvService {
       _endpoint,
       queryParameters: _query('get_series_info', {'series_id': seriesId}),
     );
-    final data = response.data;
+    final data = _decodeBody(response.data);
     if (data is Map) return Map<String, dynamic>.from(data);
     return const <String, dynamic>{};
   }
@@ -329,9 +346,8 @@ class XtreamTvService {
     final raw = value.trim();
     if (raw.isEmpty) return '';
     if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
-    final base = config.server.replaceAll(RegExp(r'/+$'), '');
-    if (raw.startsWith('/')) return '$base$raw';
-    return '$base/$raw';
+    if (raw.startsWith('/')) return '$_base$raw';
+    return '$_base/$raw';
   }
 
   /// رابط تشغيل حلقة مسلسل من نفس حساب Xtream.
@@ -339,16 +355,27 @@ class XtreamTvService {
     final ext = extension.trim().isEmpty
         ? 'mp4'
         : extension.trim().replaceFirst(RegExp(r'^\.'), '');
-    return '${config.server.replaceAll(RegExp(r'/+$'), '')}/series/${Uri.encodeComponent(config.username)}/${Uri.encodeComponent(config.password)}/${Uri.encodeComponent(episodeId)}.$ext';
+    return '$_base/series/${Uri.encodeComponent(config.username)}/${Uri.encodeComponent(config.password)}/${Uri.encodeComponent(episodeId)}.$ext';
   }
 
-  /// Raw MPEG-TS URL (best for Android/media_kit and fallback on iOS).
+  /// Raw MPEG-TS URL (primary for media_kit / libmpv on both iOS & Android).
   String streamUrl(TvChannel channel) =>
-      '${config.server.replaceAll(RegExp(r'/+$'), '')}/live/${Uri.encodeComponent(config.username)}/${Uri.encodeComponent(config.password)}/${channel.id}.ts';
+      '$_base/live/${Uri.encodeComponent(config.username)}/${Uri.encodeComponent(config.password)}/${channel.id}.ts';
 
-  /// HLS (.m3u8) URL (fastest startup, hardware decoding, and native PiP on iOS AVPlayer).
+  /// HLS (.m3u8) URL (fallback for media_kit and primary for native iOS AVPlayer PiP).
   String hlsStreamUrl(TvChannel channel) =>
-      '${config.server.replaceAll(RegExp(r'/+$'), '')}/live/${Uri.encodeComponent(config.username)}/${Uri.encodeComponent(config.password)}/${channel.id}.m3u8';
+      '$_base/live/${Uri.encodeComponent(config.username)}/${Uri.encodeComponent(config.password)}/${channel.id}.m3u8';
+
+  /// Legacy Xtream direct URL without /live/ prefix or extension.
+  String directStreamUrl(TvChannel channel) =>
+      '$_base/${Uri.encodeComponent(config.username)}/${Uri.encodeComponent(config.password)}/${channel.id}';
+
+  /// Ordered stream URLs to try automatically if the panel rejects one format.
+  List<String> streamCandidates(TvChannel channel) => <String>[
+        streamUrl(channel),
+        hlsStreamUrl(channel),
+        directStreamUrl(channel),
+      ];
 
   static List<dynamic> _asList(dynamic data) {
     if (data is List) return data;

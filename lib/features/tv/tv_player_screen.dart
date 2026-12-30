@@ -13,8 +13,8 @@ import '../../core/theme/app_theme.dart';
 import '../../widgets/network_image.dart';
 import 'tv_ios_native_video.dart';
 import 'tv_models.dart';
-import 'tv_system_pip.dart';
 import 'tv_runtime_state.dart';
+import 'tv_system_pip.dart';
 import 'xtream_tv_service.dart';
 
 class TvPlayerScreen extends StatefulWidget {
@@ -44,7 +44,11 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
 
   StreamSubscription<bool>? _bufferingSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<String>? _mpvErrorSub;
   StreamSubscription<bool>? _pipSub;
+  StreamSubscription<bool>? _iosBufferingSub;
+  StreamSubscription<bool>? _iosPlayingSub;
+  StreamSubscription<bool>? _iosPipSub;
   StreamSubscription<String?>? _iosErrorSub;
 
   late TvChannel _current;
@@ -55,6 +59,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   bool _showControls = true;
   bool _showRail = false;
   Timer? _controlsTimer;
+  Timer? _stallTimer;
   bool _lowEndLiveOptimization = false;
   int? _previousImageCacheMaximumSize;
   int? _previousImageCacheMaximumBytes;
@@ -63,17 +68,21 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   bool _userPaused = false;
   bool _openingStream = false;
 
+  // Use media_kit (libmpv/FFmpeg) by default on BOTH iOS and Android so every
+  // Xtream .ts / .m3u8 / HEVC channel plays reliably (just like VLCKit).
+  // On iOS, the user can also switch to native AVPlayer mode for system PiP.
+  bool _useIosNativePipPlayer = false;
+  int _candidateIndex = 0;
+  int _openGeneration = 0;
+
   bool get _isIOS => !kIsWeb && Platform.isIOS;
-  // Use HLS (.m3u8) first on iOS for fast hardware-decoded startup & PiP,
-  // with automatic .ts fallback handled inside AppDelegate.swift.
-  String get _streamUrl =>
-      _isIOS ? widget.service.hlsStreamUrl(_current) : widget.service.streamUrl(_current);
-  String get _fallbackStreamUrl => widget.service.streamUrl(_current);
+  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
+
+  List<String> get _candidates => widget.service.streamCandidates(_current);
+  String get _iosHlsUrl => widget.service.hlsStreamUrl(_current);
+  String get _iosFallbackUrl => widget.service.streamUrl(_current);
 
   Future<void> _enterTrueFullscreen() async {
-    // Hide both the Android status bar and navigation/gesture bar.
-    // immersiveSticky keeps video edge-to-edge and only reveals system UI
-    // temporarily when the user explicitly swipes from an edge.
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
   }
 
@@ -90,40 +99,38 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     _current = widget.channel;
     unawaited(_loadLowEndPreference());
 
+    _initMpvPlayer();
+
     if (!_isIOS) {
-      final player = Player(
-        configuration: const PlayerConfiguration(
-          // Same proven live-TV buffer used by the stable Android TV build.
-          bufferSize: 32 * 1024 * 1024,
-        ),
-      );
-      _player = player;
-      _videoController = VideoController(
-        player,
-        configuration: VideoControllerConfiguration(
-          // Android uses MediaCodec directly. Chrome preview keeps the safe
-          // generic path so the web build is not tied to an Android decoder.
-          hwdec: kIsWeb ? 'auto-safe' : 'mediacodec',
-          enableHardwareAcceleration: true,
-          androidAttachSurfaceAfterVideoParameters: true,
-        ),
-      );
-      _bufferingSub = player.stream.buffering.listen((value) {
-        if (mounted) setState(() => _buffering = value);
+      TvSystemPip.setActive(true);
+      _pipSub = TvSystemPip.state.listen((value) {
+        if (!mounted) return;
+        setState(() {
+          _pipMode = value;
+          if (value) {
+            _showControls = false;
+            _showRail = false;
+          } else {
+            _showControls = true;
+          }
+        });
+        if (!value) {
+          _enterTrueFullscreen();
+          _scheduleControlsHide();
+        }
       });
-      _playingSub = player.stream.playing.listen((value) {
-        if (mounted) setState(() => _playing = value);
-      });
-      _openCurrent();
     } else {
-      _buffering = true;
-      _bufferingSub = _iosController.bufferingStream.listen((value) {
-        if (mounted) setState(() => _buffering = value);
+      _iosBufferingSub = _iosController.bufferingStream.listen((value) {
+        if (mounted && _useIosNativePipPlayer) {
+          setState(() => _buffering = value);
+        }
       });
-      _playingSub = _iosController.playingStream.listen((value) {
-        if (mounted) setState(() => _playing = value);
+      _iosPlayingSub = _iosController.playingStream.listen((value) {
+        if (mounted && _useIosNativePipPlayer) {
+          setState(() => _playing = value);
+        }
       });
-      _pipSub = _iosController.pipStream.listen((value) {
+      _iosPipSub = _iosController.pipStream.listen((value) {
         if (!mounted) return;
         setState(() {
           _pipMode = value;
@@ -140,7 +147,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
         }
       });
       _iosErrorSub = _iosController.errorStream.listen((msg) {
-        if (mounted) {
+        if (mounted && _useIosNativePipPlayer) {
           setState(() {
             _streamError = msg;
             if (msg != null) _buffering = false;
@@ -149,27 +156,41 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
       });
     }
 
-    if (!_isIOS) {
-      TvSystemPip.setActive(true);
-      _pipSub = TvSystemPip.state.listen((value) {
-      if (!mounted) return;
-      setState(() {
-        _pipMode = value;
-        if (value) {
-          _showControls = false;
-          _showRail = false;
-        } else {
-          _showControls = true;
-        }
-      });
-      if (!value) {
-        _enterTrueFullscreen();
-        _scheduleControlsHide();
-      }
-      });
-    }
-
+    _openCurrent();
     _scheduleControlsHide();
+  }
+
+  void _initMpvPlayer() {
+    final player = Player(
+      configuration: const PlayerConfiguration(
+        bufferSize: 32 * 1024 * 1024,
+      ),
+    );
+    _player = player;
+    _videoController = VideoController(
+      player,
+      configuration: VideoControllerConfiguration(
+        // Use auto-safe on iOS (VideoToolbox) & Web, mediacodec on Android.
+        hwdec: _isAndroid ? 'mediacodec' : 'auto-safe',
+        enableHardwareAcceleration: true,
+        androidAttachSurfaceAfterVideoParameters: true,
+      ),
+    );
+    _bufferingSub = player.stream.buffering.listen((value) {
+      if (!mounted || _useIosNativePipPlayer) return;
+      if (!value) _stallTimer?.cancel();
+      setState(() => _buffering = value);
+    });
+    _playingSub = player.stream.playing.listen((value) {
+      if (!mounted || _useIosNativePipPlayer) return;
+      if (value) _stallTimer?.cancel();
+      setState(() => _playing = value);
+    });
+    _mpvErrorSub = player.stream.error.listen((message) {
+      if (!mounted || _useIosNativePipPlayer) return;
+      if (message.trim().isEmpty) return;
+      unawaited(_tryNextCandidateOrFail(reason: message));
+    });
   }
 
   Future<void> _loadLowEndPreference() async {
@@ -206,15 +227,16 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
           ? const Duration(milliseconds: 2200)
           : const Duration(seconds: 5),
       () {
-      if (!mounted || _pipMode) return;
-      setState(() {
-        _showControls = false;
-        _showRail = false;
-        _searching = false;
-        _query = '';
-        _searchController.clear();
-      });
-    });
+        if (!mounted || _pipMode) return;
+        setState(() {
+          _showControls = false;
+          _showRail = false;
+          _searching = false;
+          _query = '';
+          _searchController.clear();
+        });
+      },
+    );
   }
 
   void _markInteraction() {
@@ -246,10 +268,8 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
       _enterTrueFullscreen();
     }
 
-    // On iOS the actual player is a native AVPlayerLayer. Starting PiP while
-    // the app transitions away gives the same system window behavior users
-    // expect from premium video apps. Android auto-enter is handled natively.
     if (_isIOS &&
+        _useIosNativePipPlayer &&
         (state == AppLifecycleState.inactive ||
             state == AppLifecycleState.paused) &&
         _playing) {
@@ -257,41 +277,77 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     }
   }
 
-  Future<void> _openCurrent() async {
+  Future<void> _openCurrent({int candidateIndex = 0}) async {
     _userPaused = false;
     _openingStream = true;
+    _candidateIndex = candidateIndex;
+    final gen = ++_openGeneration;
+    _stallTimer?.cancel();
+
     if (mounted) {
       setState(() {
         _streamError = null;
         _buffering = true;
       });
     }
-    if (_isIOS) {
+
+    if (_isIOS && _useIosNativePipPlayer) {
       if (_iosController.isAttached) {
         await _iosController.open(
-          _streamUrl,
-          fallbackUrl: _fallbackStreamUrl,
+          _iosHlsUrl,
+          fallbackUrl: _iosFallbackUrl,
           headers: XtreamTvService.streamHeaders,
         );
       }
-      if (mounted) {
-        setState(() {
-          _playing = true;
-        });
-      }
+      if (mounted) setState(() => _playing = true);
       _openingStream = false;
       return;
     }
 
+    final urls = _candidates;
+    final url = urls[candidateIndex.clamp(0, urls.length - 1)];
+
     try {
-      setState(() {
-        _buffering = true;
+      await _player?.open(
+        Media(
+          url,
+          httpHeaders: XtreamTvService.streamHeaders,
+        ),
+        play: true,
+      );
+
+      // Watchdog: if this format stays stuck buffering for 6s without playing,
+      // automatically fall back to the next Xtream URL format (.ts -> .m3u8 -> direct).
+      _stallTimer = Timer(const Duration(seconds: 6), () {
+        if (!mounted || gen != _openGeneration || _useIosNativePipPlayer) return;
+        final isPlaying = _player?.state.playing ?? false;
+        final isBuffering = _player?.state.buffering ?? true;
+        if (!isPlaying || isBuffering) {
+          unawaited(_tryNextCandidateOrFail(reason: 'timeout'));
+        }
       });
-      await _player!.open(Media(_streamUrl), play: true);
     } catch (e) {
-      if (mounted) setState(() => _buffering = false);
+      if (mounted && gen == _openGeneration) {
+        await _tryNextCandidateOrFail(reason: '$e');
+      }
     } finally {
       _openingStream = false;
+    }
+  }
+
+  Future<void> _tryNextCandidateOrFail({String? reason}) async {
+    _stallTimer?.cancel();
+    if (_openingStream) return;
+    final nextIndex = _candidateIndex + 1;
+    if (nextIndex < _candidates.length) {
+      await _openCurrent(candidateIndex: nextIndex);
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _buffering = false;
+        _streamError = 'تعذر تشغيل هذه القناة حالياً. جرّب جودة أخرى أو إعادة المحاولة.';
+      });
     }
   }
 
@@ -300,17 +356,18 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     setState(() {
       _current = channel;
       _buffering = true;
+      _streamError = null;
       _showRail = false;
       _searching = false;
       _query = '';
       _searchController.clear();
     });
     _scheduleControlsHide();
-    await _openCurrent();
+    await _openCurrent(candidateIndex: 0);
   }
 
   Future<void> _togglePlay() async {
-    if (_isIOS) {
+    if (_isIOS && _useIosNativePipPlayer) {
       if (_playing) {
         _userPaused = true;
         await _iosController.pause();
@@ -333,9 +390,42 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     }
   }
 
+  Future<void> _toggleIosPlayerEngine({bool autoStartPip = false}) async {
+    if (!_isIOS) return;
+    final enableNative = !_useIosNativePipPlayer;
+    if (enableNative) {
+      await _player?.pause();
+      setState(() {
+        _useIosNativePipPlayer = true;
+        _streamError = null;
+        _buffering = true;
+      });
+      if (autoStartPip) {
+        Future<void>.delayed(const Duration(milliseconds: 900), () {
+          if (mounted && _useIosNativePipPlayer) {
+            _iosController.startPip();
+          }
+        });
+      }
+    } else {
+      await _iosController.stopPip();
+      await _iosController.pause();
+      setState(() {
+        _useIosNativePipPlayer = false;
+        _streamError = null;
+        _buffering = true;
+      });
+      await _openCurrent(candidateIndex: 0);
+    }
+  }
+
   Future<void> _enterPip() async {
     if (_isIOS) {
-      await _iosController.startPip();
+      if (!_useIosNativePipPlayer) {
+        await _toggleIosPlayerEngine(autoStartPip: true);
+      } else {
+        await _iosController.startPip();
+      }
     } else {
       await TvSystemPip.enter();
     }
@@ -354,12 +444,19 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     WidgetsBinding.instance.removeObserver(this);
     tvLivePlaybackActive.value = false;
     TvSystemPip.setActive(false);
-    if (_isIOS) _iosController.stopPip();
+    if (_isIOS) {
+      _iosController.stopPip();
+      _iosController.dispose();
+    }
+    _stallTimer?.cancel();
     _bufferingSub?.cancel();
     _playingSub?.cancel();
+    _mpvErrorSub?.cancel();
     _pipSub?.cancel();
+    _iosBufferingSub?.cancel();
+    _iosPlayingSub?.cancel();
+    _iosPipSub?.cancel();
     _iosErrorSub?.cancel();
-    if (_isIOS) _iosController.dispose();
     _controlsTimer?.cancel();
     _searchController.dispose();
     _restoreImageCacheLimits();
@@ -381,10 +478,6 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
           bottom: false,
           child: Listener(
             behavior: HitTestBehavior.translucent,
-            // Do not reveal controls on pointer-down. Otherwise a hidden UI
-            // becomes visible before the tap callback runs, and the same tap
-            // immediately toggles it off again. While controls are already
-            // visible, any touch only refreshes the 5-second inactivity timer.
             onPointerDown: (_) {
               if (_showControls && !_pipMode) {
                 _scheduleControlsHide();
@@ -393,9 +486,6 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
             child: Stack(
               fit: StackFit.expand,
               children: [
-                // Keep the native/video surface completely passive for gestures.
-                // A separate transparent hit layer above it guarantees that a
-                // *single tap* is received even when iOS uses a PlatformView.
                 Positioned.fill(
                   child: _buildVideo(),
                 ),
@@ -411,6 +501,15 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
                   _TopOverlay(
                     channel: _current,
                     railVisible: _showRail,
+                    engineLabel: _isIOS
+                        ? (_useIosNativePipPlayer ? 'AV' : 'MPV')
+                        : null,
+                    onEngineToggle: _isIOS
+                        ? () {
+                            _markInteraction();
+                            _toggleIosPlayerEngine();
+                          }
+                        : null,
                     onBack: () {
                       _markInteraction();
                       Navigator.of(context).pop();
@@ -540,78 +639,62 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   }
 
   Widget _buildVideo() {
-    if (_isIOS) {
-      return ColoredBox(
-        color: Colors.black,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            TvIosNativeVideo(
-              url: _streamUrl,
-              fallbackUrl: _fallbackStreamUrl,
-              headers: XtreamTvService.streamHeaders,
-              controller: _iosController,
-            ),
-            if (_buffering && _streamError == null)
-              const Center(
-                child: SizedBox(
-                  width: 36,
-                  height: 36,
-                  child: CircularProgressIndicator(strokeWidth: 3),
-                ),
-              ),
-            if (_streamError != null)
-              Center(
-                child: Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 28),
-                  padding: const EdgeInsets.all(18),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(.82),
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: Colors.white.withOpacity(.1)),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.error_outline_rounded, color: AppColors.redBright, size: 34),
-                      const SizedBox(height: 10),
-                      Text(
-                        _streamError!,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                      ),
-                      const SizedBox(height: 12),
-                      FilledButton.icon(
-                        onPressed: _openCurrent,
-                        icon: const Icon(Icons.refresh_rounded, size: 18),
-                        label: const Text('إعادة المحاولة'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        ),
-      );
-    }
-
     return ColoredBox(
       color: Colors.black,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (_videoController != null)
+          if (_isIOS && _useIosNativePipPlayer)
+            TvIosNativeVideo(
+              url: _iosHlsUrl,
+              fallbackUrl: _iosFallbackUrl,
+              headers: XtreamTvService.streamHeaders,
+              controller: _iosController,
+            )
+          else if (_videoController != null)
             Video(
               controller: _videoController!,
               fit: BoxFit.contain,
               controls: NoVideoControls,
             ),
-          if (_buffering)
+          if (_buffering && _streamError == null)
             const Center(
               child: SizedBox(
-                width: 34,
-                height: 34,
+                width: 36,
+                height: 36,
                 child: CircularProgressIndicator(strokeWidth: 3),
+              ),
+            ),
+          if (_streamError != null)
+            Center(
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 28),
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(.82),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: Colors.white.withOpacity(.1)),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.error_outline_rounded,
+                        color: AppColors.redBright, size: 34),
+                    const SizedBox(height: 10),
+                    Text(
+                      _streamError!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                          fontSize: 13, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      onPressed: () => _openCurrent(candidateIndex: 0),
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text('إعادة المحاولة'),
+                    ),
+                  ],
+                ),
               ),
             ),
         ],
@@ -627,6 +710,8 @@ class _TopOverlay extends StatelessWidget {
     required this.onBack,
     required this.onPip,
     required this.onRail,
+    this.engineLabel,
+    this.onEngineToggle,
   });
 
   final TvChannel channel;
@@ -634,6 +719,8 @@ class _TopOverlay extends StatelessWidget {
   final VoidCallback onBack;
   final VoidCallback onPip;
   final VoidCallback onRail;
+  final String? engineLabel;
+  final VoidCallback? onEngineToggle;
 
   @override
   Widget build(BuildContext context) {
@@ -681,6 +768,28 @@ class _TopOverlay extends StatelessWidget {
                 ],
               ),
             ),
+            if (engineLabel != null && onEngineToggle != null) ...[
+              Material(
+                color: Colors.black.withOpacity(.52),
+                borderRadius: BorderRadius.circular(999),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: onEngineToggle,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    child: Text(
+                      engineLabel!,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w900,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 7),
+            ],
             _RoundButton(icon: Icons.picture_in_picture_alt_rounded, onTap: onPip),
             const SizedBox(width: 7),
             _RoundButton(
@@ -794,7 +903,9 @@ class _ChannelRail extends StatelessWidget {
                     onTap: onSearchToggle,
                     child: Padding(
                       padding: const EdgeInsets.all(6),
-                      child: Icon(searching ? Icons.close_rounded : Icons.search_rounded, size: 18),
+                      child: Icon(
+                          searching ? Icons.close_rounded : Icons.search_rounded,
+                          size: 18),
                     ),
                   ),
                 ],

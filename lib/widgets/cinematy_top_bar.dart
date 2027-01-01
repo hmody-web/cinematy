@@ -62,11 +62,9 @@ class CinematyTopBar extends StatelessWidget implements PreferredSizeWidget {
         backgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
         flexibleSpace: ClipRect(
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-            child: DecoratedBox(
+          child: KeyedSubtree(child: DecoratedBox(
               decoration: BoxDecoration(
-                color: AppColors.background.withOpacity(.82),
+                color: AppColors.background.withOpacity(.94),
                 border: Border(bottom: BorderSide(color: Colors.white.withOpacity(.035))),
               ),
             ),
@@ -462,9 +460,7 @@ class _AccountQuickActionState extends State<_AccountQuickAction> {
                 child: ClipRRect(
                   key: _anchorKey,
                   borderRadius: BorderRadius.circular(16),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                    child: Material(
+                  child: KeyedSubtree(child: Material(
                       color: Colors.white.withOpacity(.055),
                       child: InkWell(
                         autofocus: kIsWeb,
@@ -1282,9 +1278,7 @@ class _TopSignOutSheet extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(26),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-          child: Container(
+        child: KeyedSubtree(child: Container(
             padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
             decoration: BoxDecoration(
               color: const Color(0xF2191515),
@@ -1453,9 +1447,7 @@ class _TopActionState extends State<_TopAction> {
         curve: Curves.easeOutCubic,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(16),
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-            child: Material(
+          child: KeyedSubtree(child: Material(
               color: Colors.white.withOpacity(.055),
               child: InkWell(
                 focusColor: Colors.transparent,

@@ -83,6 +83,7 @@ workflows:
           p['CFBundleDisplayName'] = 'سينماتي'
           p['CFBundleName'] = 'cinematy'
           p['NSAppTransportSecurity'] = {'NSAllowsArbitraryLoads': True}
+          p['UIBackgroundModes'] = ['audio']
           p['UISupportedInterfaceOrientations'] = [
               'UIInterfaceOrientationPortrait',
               'UIInterfaceOrientationLandscapeLeft',
@@ -211,7 +212,12 @@ workflows:
           fi
 
           echo "PASS: final Runner binary contains Cinematy UIScene native UITabBar."
-          echo "PASS: built Info.plist launches SceneDelegate."
+          BG_MODE=$(/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$APP_PATH/Info.plist")
+          if [ "$BG_MODE" != "audio" ]; then
+            echo "ERROR: Built Info.plist is missing UIBackgroundModes=audio (required for PiP & background audio)."
+            exit 1
+          fi
+          echo "PASS: built Info.plist launches SceneDelegate and enables UIBackgroundModes=audio (PiP ready)."
           du -sh "$APP_PATH"
 
       - name: Create unsigned ZIP
@@ -290,6 +296,7 @@ workflows:
               p = plistlib.load(f)
           p['CFBundleDisplayName'] = 'سينماتي'
           p['NSAppTransportSecurity'] = {'NSAllowsArbitraryLoads': True}
+          p['UIBackgroundModes'] = ['audio']
           p['CFBundleURLTypes'] = [{
               'CFBundleTypeRole': 'Editor',
               'CFBundleURLSchemes': [

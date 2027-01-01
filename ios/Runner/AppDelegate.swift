@@ -18,6 +18,7 @@ import UIKit
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
 
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "CinematyTvNativePlayer") {
+      CinematyPipSessionManager.shared.configureHostChannel(messenger: registrar.messenger())
       registrar.register(
         CinematyTvPlayerFactory(messenger: registrar.messenger()),
         withId: "cinematy/tv_native_player"
@@ -53,7 +54,7 @@ private final class CinematyTvPlayerFactory: NSObject, FlutterPlatformViewFactor
     viewIdentifier viewId: Int64,
     arguments args: Any?
   ) -> FlutterPlatformView {
-    CinematyAvPlayerView(
+    CinematyAvPlatformHost(
       frame: frame,
       viewId: viewId,
       args: args as? [String: Any],
@@ -101,16 +102,81 @@ private final class CinematyAvContainerView: UIView {
   }
 }
 
-/// Native iOS AVPlayer + AVPictureInPictureController + MPNowPlayingInfoCenter
-/// backed by Cinematy's local loopback HLS proxy (127.0.0.1).
-private final class CinematyAvPlayerView: NSObject,
-  FlutterPlatformView,
+/// Lightweight FlutterPlatformView wrapper that borrows the shared
+/// `CinematyPipSessionManager` player view while `TvPlayerScreen` is on screen.
+/// When `TvPlayerScreen` pops during active PiP, the player view is parked in
+/// the app's UIWindow so PiP continues seamlessly while the user browses the app.
+private final class CinematyAvPlatformHost: NSObject, FlutterPlatformView {
+  private let hostView: UIView
+  private let channel: FlutterMethodChannel
+
+  init(
+    frame: CGRect,
+    viewId: Int64,
+    args: [String: Any]?,
+    messenger: FlutterBinaryMessenger
+  ) {
+    hostView = UIView(frame: frame)
+    hostView.backgroundColor = .black
+    hostView.clipsToBounds = true
+
+    channel = FlutterMethodChannel(
+      name: "cinematy/tv_native_player/\(viewId)",
+      binaryMessenger: messenger
+    )
+    super.init()
+
+    let reattach = (args?["reattach"] as? Bool) ?? false
+    let urlStr = args?["url"] as? String
+    let headers = args?["headers"] as? [String: String] ?? [:]
+
+    CinematyPipSessionManager.shared.attach(
+      hostView: hostView,
+      viewChannel: channel,
+      urlString: urlStr,
+      headers: headers,
+      reattach: reattach
+    )
+
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self else {
+        result(nil)
+        return
+      }
+      CinematyPipSessionManager.shared.handleViewCall(
+        call,
+        from: self.hostView,
+        result: result
+      )
+    }
+  }
+
+  deinit {
+    channel.setMethodCallHandler(nil)
+    CinematyPipSessionManager.shared.detach(hostView: hostView)
+  }
+
+  func view() -> UIView {
+    hostView
+  }
+}
+
+/// Singleton native AVPlayer + AVPictureInPictureController manager that
+/// survives `TvPlayerScreen` pop so the user can browse Cinematy freely while
+/// watching in PiP, and restores `TvPlayerScreen` when tapping PiP fullscreen.
+private final class CinematyPipSessionManager: NSObject,
   AVPictureInPictureControllerDelegate
 {
-  private let container: CinematyAvContainerView
+  static let shared = CinematyPipSessionManager()
+
+  private let playerView = CinematyAvContainerView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
   private let player = AVPlayer()
   private var pipController: AVPictureInPictureController?
-  private var channel: FlutterMethodChannel?
+  private var parkingView: UIView?
+
+  private weak var attachedHostView: UIView?
+  private weak var activeViewChannel: FlutterMethodChannel?
+  private var globalHostChannel: FlutterMethodChannel?
 
   private var timeControlObs: NSKeyValueObservation?
   private var pipPossibleObs: NSKeyValueObservation?
@@ -122,22 +188,16 @@ private final class CinematyAvPlayerView: NSObject,
   private var willEnterFgObs: NSObjectProtocol?
 
   private var isPiPActive = false
+  private var isStartingPiP = false
+  private var isRestoringFromPiP = false
   private var detachedForBackgroundAudio = false
   private var videoCheckWorkItem: DispatchWorkItem?
+  private var pendingRestoreCompletion: ((Bool) -> Void)?
   private var openGeneration = 0
 
-  init(
-    frame: CGRect,
-    viewId: Int64,
-    args: [String: Any]?,
-    messenger: FlutterBinaryMessenger
-  ) {
-    container = CinematyAvContainerView(frame: frame)
+  private override init() {
     super.init()
-
-    activateAudioSession()
-
-    container.playerLayer.player = player
+    playerView.playerLayer.player = player
     player.automaticallyWaitsToMinimizeStalling = true
     player.allowsExternalPlayback = true
     player.preventsDisplaySleepDuringVideoPlayback = true
@@ -145,87 +205,192 @@ private final class CinematyAvPlayerView: NSObject,
       player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
     }
 
-    container.onAttachedToWindow = { [weak self] in
+    playerView.onAttachedToWindow = { [weak self] in
       self?.ensurePictureInPictureConfigured()
     }
 
     setupPlayerObservers()
     setupLifecycleObservers()
     setupRemoteCommands()
+  }
 
-    let methodChannel = FlutterMethodChannel(
-      name: "cinematy/tv_native_player/\(viewId)",
+  func configureHostChannel(messenger: FlutterBinaryMessenger) {
+    let ch = FlutterMethodChannel(
+      name: "cinematy/tv_pip_host",
       binaryMessenger: messenger
     )
-    channel = methodChannel
-    methodChannel.setMethodCallHandler { [weak self] call, result in
+    globalHostChannel = ch
+    ch.setMethodCallHandler { [weak self] call, result in
       guard let self else {
         result(nil)
         return
       }
       switch call.method {
-      case "open":
-        guard
-          let body = call.arguments as? [String: Any],
-          let urlStr = body["url"] as? String
-        else {
-          result(FlutterError(code: "bad_url", message: "Missing URL", details: nil))
-          return
-        }
-        let headers = body["headers"] as? [String: String] ?? [:]
-        self.open(urlString: urlStr, headers: headers)
+      case "isPipActive":
+        result(self.isPiPActive)
+      case "stopActivePip":
+        self.stopAndClearSession()
         result(nil)
-      case "play":
-        self.activateAudioSession()
-        self.player.play()
-        result(nil)
-      case "pause":
-        self.player.pause()
-        result(nil)
-      case "startPiP":
-        self.requestStartPiP()
-        result(nil)
-      case "stopPiP":
-        DispatchQueue.main.async { [weak self] in
-          guard let self, let pip = self.pipController else { return }
-          if pip.isPictureInPictureActive {
-            pip.stopPictureInPicture()
-          }
-        }
-        result(nil)
-      case "isPiPSupported":
-        result(AVPictureInPictureController.isPictureInPictureSupported())
       default:
         result(FlutterMethodNotImplemented)
       }
     }
+  }
 
-    if let urlStr = args?["url"] as? String, !urlStr.isEmpty {
-      let headers = args?["headers"] as? [String: String] ?? [:]
-      open(urlString: urlStr, headers: headers)
+  func attach(
+    hostView: UIView,
+    viewChannel: FlutterMethodChannel,
+    urlString: String?,
+    headers: [String: String],
+    reattach: Bool
+  ) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.attachedHostView = hostView
+      self.activeViewChannel = viewChannel
+
+      self.playerView.removeFromSuperview()
+      self.playerView.frame = hostView.bounds
+      self.playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      hostView.addSubview(self.playerView)
+
+      if self.playerView.playerLayer.player == nil {
+        self.playerView.playerLayer.player = self.player
+      }
+      self.ensurePictureInPictureConfigured()
+
+      if reattach && self.player.currentItem != nil {
+        self.emitView("buffering", self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        self.emitView("playing", self.player.rate > 0)
+        self.emitView("error", nil)
+        if let completion = self.pendingRestoreCompletion {
+          self.pendingRestoreCompletion = nil
+          completion(true)
+        }
+        return
+      }
+
+      if let urlStr = urlString, !urlStr.isEmpty {
+        self.open(urlString: urlStr, headers: headers)
+      }
     }
   }
 
-  deinit {
+  func detach(hostView: UIView) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      guard self.attachedHostView === hostView else { return }
+      self.attachedHostView = nil
+      self.activeViewChannel = nil
+
+      if self.isPiPActive || self.isStartingPiP {
+        // Keep AVPlayerLayer inside a live UIWindow while PiP floats over the app.
+        self.parkPlayerViewInWindow()
+      } else {
+        self.stopAndClearSession()
+      }
+    }
+  }
+
+  func handleViewCall(
+    _ call: FlutterMethodCall,
+    from hostView: UIView,
+    result: @escaping FlutterResult
+  ) {
+    guard attachedHostView === hostView else {
+      result(nil)
+      return
+    }
+    switch call.method {
+    case "open":
+      guard
+        let body = call.arguments as? [String: Any],
+        let urlStr = body["url"] as? String
+      else {
+        result(FlutterError(code: "bad_url", message: "Missing URL", details: nil))
+        return
+      }
+      let headers = body["headers"] as? [String: String] ?? [:]
+      open(urlString: urlStr, headers: headers)
+      result(nil)
+    case "play":
+      activateAudioSession()
+      player.play()
+      result(nil)
+    case "pause":
+      player.pause()
+      result(nil)
+    case "startPiP":
+      requestStartPiP()
+      result(nil)
+    case "stopPiP":
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let pip = self.pipController else { return }
+        if pip.isPictureInPictureActive {
+          pip.stopPictureInPicture()
+        }
+      }
+      result(nil)
+    case "isPiPSupported":
+      result(AVPictureInPictureController.isPictureInPictureSupported())
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func stopAndClearSession() {
     videoCheckWorkItem?.cancel()
-    clearItemObservers()
-    timeControlObs?.invalidate()
-    pipPossibleObs?.invalidate()
-    if let obs = didEnterBgObs { NotificationCenter.default.removeObserver(obs) }
-    if let obs = willEnterFgObs { NotificationCenter.default.removeObserver(obs) }
-    clearRemoteCommands()
-    channel?.setMethodCallHandler(nil)
+    isStartingPiP = false
+    isRestoringFromPiP = false
+    if let completion = pendingRestoreCompletion {
+      pendingRestoreCompletion = nil
+      completion(false)
+    }
     if pipController?.isPictureInPictureActive == true {
       pipController?.stopPictureInPicture()
     }
-    pipController?.delegate = nil
-    pipController = nil
+    isPiPActive = false
+    clearItemObservers()
     player.pause()
     player.replaceCurrentItem(with: nil)
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
   }
 
-  func view() -> UIView {
-    container
+  private func parkPlayerViewInWindow() {
+    guard let window = activeKeyWindow() else { return }
+    let park: UIView
+    if let existing = parkingView, existing.superview === window {
+      park = existing
+    } else {
+      parkingView?.removeFromSuperview()
+      let view = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
+      view.isUserInteractionEnabled = false
+      view.alpha = 0.01
+      view.clipsToBounds = true
+      window.insertSubview(view, at: 0)
+      parkingView = view
+      park = view
+    }
+    playerView.removeFromSuperview()
+    playerView.frame = park.bounds
+    park.addSubview(playerView)
+  }
+
+  private func activeKeyWindow() -> UIWindow? {
+    if #available(iOS 13.0, *) {
+      let scenes = UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+      for scene in scenes where scene.activationState == .foregroundActive {
+        if let key = scene.windows.first(where: { $0.isKeyWindow }) {
+          return key
+        }
+        if let first = scene.windows.first {
+          return first
+        }
+      }
+      return scenes.first?.windows.first
+    }
+    return UIApplication.shared.keyWindow
   }
 
   private func activateAudioSession() {
@@ -245,10 +410,10 @@ private final class CinematyAvPlayerView: NSObject,
 
     let controller: AVPictureInPictureController?
     if #available(iOS 15.0, *) {
-      let source = AVPictureInPictureController.ContentSource(playerLayer: container.playerLayer)
+      let source = AVPictureInPictureController.ContentSource(playerLayer: playerView.playerLayer)
       controller = AVPictureInPictureController(contentSource: source)
     } else {
-      controller = AVPictureInPictureController(playerLayer: container.playerLayer)
+      controller = AVPictureInPictureController(playerLayer: playerView.playerLayer)
     }
 
     guard let pip = controller else { return }
@@ -259,10 +424,7 @@ private final class CinematyAvPlayerView: NSObject,
     if #available(iOS 15.0, *) {
       pip.requiresLinearPlayback = true
     }
-    pipPossibleObs = pip.observe(\.isPictureInPicturePossible, options: [.new]) { _, _ in
-      // Keeping an active KVO observer on isPictureInPicturePossible ensures
-      // AVKit maintains readiness for automatic inline PiP transitions.
-    }
+    pipPossibleObs = pip.observe(\.isPictureInPicturePossible, options: [.new]) { _, _ in }
     pipController = pip
   }
 
@@ -272,20 +434,23 @@ private final class CinematyAvPlayerView: NSObject,
       self.activateAudioSession()
       self.ensurePictureInPictureConfigured()
       guard let pip = self.pipController else {
-        self.emit("error", "النافذة العائمة غير مدعومة على هذا الجهاز.")
+        self.emitView("error", "النافذة العائمة غير مدعومة على هذا الجهاز.")
         return
       }
       if pip.isPictureInPictureActive {
+        self.emitGlobal("pipStarted", true)
         return
       }
+      self.isStartingPiP = true
       if pip.isPictureInPicturePossible {
         pip.startPictureInPicture()
       } else {
-        // Retry briefly once video frames finish decoding into AVPlayerLayer.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
           guard let self, let retryPip = self.pipController else { return }
           if retryPip.isPictureInPicturePossible && !retryPip.isPictureInPictureActive {
             retryPip.startPictureInPicture()
+          } else {
+            self.isStartingPiP = false
           }
         }
       }
@@ -300,11 +465,9 @@ private final class CinematyAvPlayerView: NSObject,
     ) { [weak self] _ in
       guard let self else { return }
       self.activateAudioSession()
-      // If PiP is NOT active (e.g. screen locked), detach AVPlayerLayer so iOS
-      // keeps live audio playing smoothly in the background instead of pausing.
-      if !self.isPiPActive && self.player.rate > 0 {
+      if !self.isPiPActive && !self.isStartingPiP && self.player.rate > 0 {
         self.detachedForBackgroundAudio = true
-        self.container.playerLayer.player = nil
+        self.playerView.playerLayer.player = nil
       }
     }
 
@@ -316,7 +479,7 @@ private final class CinematyAvPlayerView: NSObject,
       guard let self else { return }
       if self.detachedForBackgroundAudio {
         self.detachedForBackgroundAudio = false
-        self.container.playerLayer.player = self.player
+        self.playerView.playerLayer.player = self.player
       }
     }
   }
@@ -336,13 +499,6 @@ private final class CinematyAvPlayerView: NSObject,
     }
   }
 
-  private func clearRemoteCommands() {
-    let center = MPRemoteCommandCenter.shared()
-    center.playCommand.removeTarget(nil)
-    center.pauseCommand.removeTarget(nil)
-    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-  }
-
   private func updateNowPlaying(isPlaying: Bool) {
     MPNowPlayingInfoCenter.default().nowPlayingInfo = [
       MPMediaItemPropertyTitle: "Cinematy Live TV",
@@ -358,16 +514,16 @@ private final class CinematyAvPlayerView: NSObject,
       case .playing:
         self.ensurePictureInPictureConfigured()
         self.updateNowPlaying(isPlaying: true)
-        self.emit("buffering", false)
-        self.emit("playing", true)
-        self.emit("error", nil)
+        self.emitView("buffering", false)
+        self.emitView("playing", true)
+        self.emitView("error", nil)
         self.scheduleVideoTrackCheck()
       case .waitingToPlayAtSpecifiedRate:
-        self.emit("buffering", true)
+        self.emitView("buffering", true)
       case .paused:
         self.updateNowPlaying(isPlaying: false)
-        self.emit("buffering", false)
-        self.emit("playing", false)
+        self.emitView("buffering", false)
+        self.emitView("playing", false)
       @unknown default:
         break
       }
@@ -387,9 +543,15 @@ private final class CinematyAvPlayerView: NSObject,
     }
   }
 
-  private func emit(_ method: String, _ value: Any?) {
+  private func emitView(_ method: String, _ value: Any?) {
     DispatchQueue.main.async { [weak self] in
-      self?.channel?.invokeMethod(method, arguments: value)
+      self?.activeViewChannel?.invokeMethod(method, arguments: value)
+    }
+  }
+
+  private func emitGlobal(_ method: String, _ value: Any?) {
+    DispatchQueue.main.async { [weak self] in
+      self?.globalHostChannel?.invokeMethod(method, arguments: value)
     }
   }
 
@@ -400,33 +562,31 @@ private final class CinematyAvPlayerView: NSObject,
       guard let self, gen == self.openGeneration else { return }
       guard self.player.timeControlStatus == .playing,
             let item = self.player.currentItem else { return }
-      // If AVPlayer is playing audio but presentationSize stays 0x0 after 3.5s,
-      // the channel's video codec is unsupported by AVPlayer -> fallback to MPV.
       if item.presentationSize.width < 2 || item.presentationSize.height < 2 {
         self.player.pause()
-        self.emit("audioOnlyFallback", true)
+        self.emitView("audioOnlyFallback", true)
       }
     }
     videoCheckWorkItem = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
   }
 
   private func open(urlString: String, headers: [String: String]) {
     videoCheckWorkItem?.cancel()
     openGeneration += 1
     clearItemObservers()
-    emit("buffering", true)
-    emit("error", nil)
+    emitView("buffering", true)
+    emitView("error", nil)
 
     guard let url = URL(string: urlString) else {
-      emit("buffering", false)
-      emit("error", "رابط القناة غير صالح.")
+      emitView("buffering", false)
+      emitView("error", "رابط القناة غير صالح.")
       return
     }
 
     activateAudioSession()
-    if container.playerLayer.player == nil {
-      container.playerLayer.player = player
+    if playerView.playerLayer.player == nil {
+      playerView.playerLayer.player = player
     }
     ensurePictureInPictureConfigured()
 
@@ -442,15 +602,15 @@ private final class CinematyAvPlayerView: NSObject,
       switch observedItem.status {
       case .readyToPlay:
         self.ensurePictureInPictureConfigured()
-        self.emit("error", nil)
+        self.emitView("error", nil)
         if self.player.rate == 0 {
           self.player.play()
         }
       case .failed:
-        self.emit("buffering", false)
-        self.emit("playing", false)
+        self.emitView("buffering", false)
+        self.emitView("playing", false)
         let detail = observedItem.error?.localizedDescription ?? "تعذر تشغيل البث على AVPlayer."
-        self.emit("error", "تعذر تشغيل هذه القناة على وضع PiP (\(detail)). جرّب التبديل إلى MPV.")
+        self.emitView("error", "تعذر تشغيل هذه القناة على وضع PiP (\(detail)). جرّب التبديل إلى MPV.")
       case .unknown:
         break
       @unknown default:
@@ -460,13 +620,13 @@ private final class CinematyAvPlayerView: NSObject,
 
     bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] observedItem, _ in
       if observedItem.isPlaybackBufferEmpty {
-        self?.emit("buffering", true)
+        self?.emitView("buffering", true)
       }
     }
 
     keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] observedItem, _ in
       if observedItem.isPlaybackLikelyToKeepUp {
-        self?.emit("buffering", false)
+        self?.emitView("buffering", false)
       }
     }
 
@@ -475,8 +635,8 @@ private final class CinematyAvPlayerView: NSObject,
       object: item,
       queue: .main
     ) { [weak self] _ in
-      self?.emit("buffering", false)
-      self?.emit("error", "انقطع البث مؤقتاً. اضغط إعادة المحاولة أو بدّل إلى MPV.")
+      self?.emitView("buffering", false)
+      self?.emitView("error", "انقطع البث مؤقتاً. اضغط إعادة المحاولة أو بدّل إلى MPV.")
     }
 
     player.replaceCurrentItem(with: item)
@@ -487,25 +647,38 @@ private final class CinematyAvPlayerView: NSObject,
 
   func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
     isPiPActive = true
+    isStartingPiP = false
     detachedForBackgroundAudio = false
-    if container.playerLayer.player == nil {
-      container.playerLayer.player = player
+    if playerView.playerLayer.player == nil {
+      playerView.playerLayer.player = player
     }
-    emit("pipChanged", true)
+    emitView("pipChanged", true)
   }
 
   func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
     isPiPActive = true
-    emit("pipChanged", true)
+    isStartingPiP = false
+    emitView("pipChanged", true)
+    emitGlobal("pipStarted", true)
   }
 
   func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
-    isPiPActive = false
+    isStartingPiP = false
   }
 
   func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+    let wasRestoring = isRestoringFromPiP
     isPiPActive = false
-    emit("pipChanged", false)
+    isStartingPiP = false
+    isRestoringFromPiP = false
+    emitView("pipChanged", false)
+
+    // If user closed the PiP window (X button) while browsing outside TvPlayerScreen,
+    // stop playback cleanly and notify Flutter to close the local HLS proxy.
+    if !wasRestoring && attachedHostView == nil {
+      stopAndClearSession()
+      emitGlobal("pipClosed", true)
+    }
   }
 
   func pictureInPictureController(
@@ -513,13 +686,27 @@ private final class CinematyAvPlayerView: NSObject,
     failedToStartPictureInPictureWithError error: Error
   ) {
     isPiPActive = false
-    emit("pipChanged", false)
+    isStartingPiP = false
+    emitView("pipChanged", false)
   }
 
   func pictureInPictureController(
     _ controller: AVPictureInPictureController,
     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
   ) {
-    completionHandler(true)
+    isRestoringFromPiP = true
+    if attachedHostView != nil {
+      completionHandler(true)
+      return
+    }
+    pendingRestoreCompletion = completionHandler
+    emitGlobal("restorePlayer", true)
+
+    // Safety timeout in case Flutter navigation is unavailable
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+      guard let self, let pending = self.pendingRestoreCompletion else { return }
+      self.pendingRestoreCompletion = nil
+      pending(true)
+    }
   }
 }

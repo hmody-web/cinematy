@@ -16,9 +16,10 @@ Future<void> main() async {
   );
 
   MediaKit.ensureInitialized();
-  // Keep already-decoded posters in memory while the user moves between
-  // Home, search and details. Disk caching handles longer-term persistence.
-  PaintingBinding.instance.imageCache.maximumSize = kIsWeb ? 1600 : 1000;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = (kIsWeb ? 256 : 192) << 20;
+  // Keep decoded posters bounded in memory so iOS stays responsive without
+  // GC pauses or memory-pressure stalls while browsing movies and TV.
+  PaintingBinding.instance.imageCache.maximumSize = kIsWeb ? 1000 : 350;
+  PaintingBinding.instance.imageCache.maximumSizeBytes =
+      (kIsWeb ? 160 : 96) << 20;
   runApp(const ProviderScope(child: CinematyApp()));
 }

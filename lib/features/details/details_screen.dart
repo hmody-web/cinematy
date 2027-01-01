@@ -723,7 +723,7 @@ class _TvDetailsView extends StatelessWidget {
                 opacity: .30,
                 child: CinematyNetworkImage(
                   url: backdrop,
-                  memCacheWidth: 2400,
+                  memCacheWidth: kIsWeb ? 1400 : 960,
                   fit: BoxFit.cover,
                 ),
               ),
@@ -887,7 +887,7 @@ class _TvPosterHero extends StatelessWidget {
           const ColoredBox(color: Color(0xFF111111)),
           CinematyNetworkImage(
             url: poster,
-            memCacheWidth: 1100,
+            memCacheWidth: kIsWeb ? 900 : 640,
             fit: BoxFit.cover,
           ),
           const DecoratedBox(
@@ -1706,7 +1706,7 @@ class _ImmersiveHero extends StatelessWidget {
     return SizedBox(
       height: h,
       child: Stack(fit: StackFit.expand, children: [
-        Hero(tag: 'media-${media.id}', child: CinematyNetworkImage(url: backdrop, memCacheWidth: 2200)),
+        CinematyNetworkImage(url: backdrop, memCacheWidth: kIsWeb ? 1400 : 960),
         const DecoratedBox(
           decoration: BoxDecoration(
             gradient: LinearGradient(
@@ -1952,9 +1952,7 @@ class _GlassIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ClipOval(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-          child: IconButton(style: IconButton.styleFrom(backgroundColor: Colors.black.withOpacity(.32)), onPressed: onTap, icon: Icon(icon, size: 20)),
+        child: KeyedSubtree(child: IconButton(style: IconButton.styleFrom(backgroundColor: Colors.black.withOpacity(.32)), onPressed: onTap, icon: Icon(icon, size: 20)),
         ),
       );
 }

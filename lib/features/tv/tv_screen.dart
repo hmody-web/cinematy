@@ -495,13 +495,41 @@ class _TvScreenState extends ConsumerState<TvScreen>
     }
 
     try {
-      final results = await Future.wait([
-        _service.getCategories(forceRefresh: forceRefresh),
-        _service.getChannels(forceRefresh: forceRefresh),
-      ]);
+      // 1) Fetch categories + full channels in parallel, but render categories
+      //    and a fast initial batch immediately instead of blocking on all 10k+.
+      final catsFuture = _service.getCategories(forceRefresh: forceRefresh);
+      final allFuture = _service.getChannels(forceRefresh: forceRefresh);
+
+      final cats = await catsFuture;
       if (!mounted || serial != _requestSerial) return;
-      final cats = results[0] as List<TvCategory>;
-      final all = results[1] as List<TvChannel>;
+      if (cats.isNotEmpty) {
+        setState(() {
+          _categories = cats;
+          _loadingCategories = false;
+        });
+      }
+
+      // If "الكل" has no cached channels yet, fetch the top priority category
+      // (typically beIN / Sports, ~50 channels, <0.5s) so the grid populates
+      // right away while the full list finishes downloading in the background.
+      if (_channels.isEmpty && cats.isNotEmpty) {
+        unawaited(() async {
+          try {
+            final quick = await _service.getChannels(categoryId: cats.first.id);
+            if (!mounted || serial != _requestSerial) return;
+            if (_allChannels.isEmpty && quick.isNotEmpty) {
+              setState(() {
+                _channels = quick;
+                _loadingChannels = false;
+                _error = null;
+              });
+            }
+          } catch (_) {}
+        }());
+      }
+
+      final all = await allFuture;
+      if (!mounted || serial != _requestSerial) return;
       setState(() {
         _categories = cats;
         _allChannels = all;

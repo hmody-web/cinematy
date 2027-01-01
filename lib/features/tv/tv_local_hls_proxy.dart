@@ -598,6 +598,9 @@ class _TsLiveSession {
         // Random Access Indicator bit (0x40) in adaptation field flags
         isRandomAccess = (data[offset + 5] & 0x40) != 0;
       }
+      if (!isRandomAccess && pusi && pid != 0x0000 && pid != _pmtPid && (afc == 1 || afc == 3)) {
+        isRandomAccess = _hasVideoKeyframeStart(data, offset, afc);
+      }
 
       // Capture PAT (PID 0) and derive PMT PID
       if (pid == 0x0000) {
@@ -609,7 +612,9 @@ class _TsLiveSession {
 
       final elapsedMs = DateTime.now().difference(_segmentStart).inMilliseconds;
       final segBytes = _currentSegment.length;
-      final shouldCut = (segBytes > 64 * 1024 &&
+      final hasTables = _patPacket != null && (_pmtPacket != null || _pmtPid <= 0);
+      final shouldCut = (hasTables &&
+              segBytes > 64 * 1024 &&
               ((elapsedMs >= _minSegmentMs && isRandomAccess) ||
                   elapsedMs >= _maxSegmentMs ||
                   segBytes >= _maxSegmentBytes));
@@ -634,6 +639,52 @@ class _TsLiveSession {
     if (offset < len) {
       _pendingRemainder.addAll(Uint8List.sublistView(data, offset, len));
     }
+  }
+
+  bool _hasVideoKeyframeStart(Uint8List data, int offset, int afc) {
+    var pos = offset + 4;
+    if (afc == 3) {
+      pos += 1 + data[offset + 4];
+    }
+    final end = offset + _packetSize;
+    if (pos + 9 >= end) return false;
+    // Check PES start code 00 00 01 and video stream ID (0xE0..0xEF)
+    if (data[pos] != 0x00 || data[pos + 1] != 0x00 || data[pos + 2] != 0x01) {
+      return false;
+    }
+    final streamId = data[pos + 3];
+    if (streamId < 0xE0 || streamId > 0xEF) return false;
+    final pesHeaderLen = data[pos + 8];
+    var p = pos + 9 + pesHeaderLen;
+    while (p + 4 < end) {
+      if (data[p] == 0x00 && data[p + 1] == 0x00) {
+        int nalPos = -1;
+        if (data[p + 2] == 0x01) {
+          nalPos = p + 3;
+        } else if (p + 4 < end && data[p + 2] == 0x00 && data[p + 3] == 0x01) {
+          nalPos = p + 4;
+        }
+        if (nalPos > 0 && nalPos < end) {
+          final b = data[nalPos];
+          final h264Type = b & 0x1F;
+          final hevcType = (b >> 1) & 0x3F;
+          // H.264 IDR (5) or SPS (7), or HEVC IDR (19, 20) / CRA (21) / VPS (32) / SPS (33)
+          if (h264Type == 5 ||
+              h264Type == 7 ||
+              hevcType == 19 ||
+              hevcType == 20 ||
+              hevcType == 21 ||
+              hevcType == 32 ||
+              hevcType == 33) {
+            return true;
+          }
+          p = nalPos + 1;
+          continue;
+        }
+      }
+      p++;
+    }
+    return false;
   }
 
   void _extractPmtPid(Uint8List data, int offset, bool pusi, int afc) {

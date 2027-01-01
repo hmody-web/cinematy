@@ -723,6 +723,8 @@ class _TvDetailsView extends StatelessWidget {
                 opacity: .30,
                 child: CinematyNetworkImage(
                   url: backdrop,
+                  fallbackPreviewUrl: poster.isNotEmpty ? poster : null,
+                  fallbackMemCacheWidth: 320,
                   memCacheWidth: kIsWeb ? 1400 : 960,
                   fit: BoxFit.cover,
                 ),
@@ -887,6 +889,8 @@ class _TvPosterHero extends StatelessWidget {
           const ColoredBox(color: Color(0xFF111111)),
           CinematyNetworkImage(
             url: poster,
+            fallbackPreviewUrl: media.posterUrl.isNotEmpty ? media.posterUrl : null,
+            fallbackMemCacheWidth: 320,
             memCacheWidth: kIsWeb ? 900 : 640,
             fit: BoxFit.cover,
           ),
@@ -1706,7 +1710,12 @@ class _ImmersiveHero extends StatelessWidget {
     return SizedBox(
       height: h,
       child: Stack(fit: StackFit.expand, children: [
-        CinematyNetworkImage(url: backdrop, memCacheWidth: kIsWeb ? 1400 : 960),
+        CinematyNetworkImage(
+          url: backdrop,
+          fallbackPreviewUrl: media.posterUrl.isNotEmpty ? media.posterUrl : null,
+          fallbackMemCacheWidth: 320,
+          memCacheWidth: kIsWeb ? 1400 : 960,
+        ),
         const DecoratedBox(
           decoration: BoxDecoration(
             gradient: LinearGradient(

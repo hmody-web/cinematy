@@ -206,7 +206,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             physics: const BouncingScrollPhysics(
               parent: AlwaysScrollableScrollPhysics(),
             ),
-            cacheExtent: 1200,
+            cacheExtent: 500,
             slivers: [
               _topBarSliver(
                 downloads.items.length + downloads.activeItems.length,
@@ -455,11 +455,9 @@ SliverAppBar _topBarSliver(
       backgroundColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
       flexibleSpace: ClipRect(
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-          child: DecoratedBox(
+        child: KeyedSubtree(child: DecoratedBox(
             decoration: BoxDecoration(
-              color: AppColors.background.withOpacity(.82),
+              color: AppColors.background.withOpacity(.94),
               border: Border(
                 bottom: BorderSide(color: Colors.white.withOpacity(.035)),
               ),
@@ -906,7 +904,7 @@ class _HorizontalRail extends StatelessWidget {
         child: ListView.separated(
           padding: const EdgeInsets.symmetric(horizontal: 18),
           scrollDirection: Axis.horizontal,
-          cacheExtent: 900,
+          cacheExtent: 400,
           itemCount: items.length + (onMore == null ? 0 : 1),
           separatorBuilder: (_, __) => SizedBox(width: kIsWeb ? 18 : 12),
           itemBuilder: (_, i) {
@@ -1198,7 +1196,7 @@ class _HeroCarouselState extends State<_HeroCarousel> {
                           const ColoredBox(color: Color(0xFF070707)),
                           CinematyNetworkImage(
                             url: image,
-                            memCacheWidth: 1800,
+                            memCacheWidth: kIsWeb ? 1400 : 960,
                             fit: BoxFit.cover,
                           ),
                           const DecoratedBox(

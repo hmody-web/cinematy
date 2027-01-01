@@ -19,6 +19,32 @@ dynamic _decodeJsonInIsolate(String raw) {
   }
 }
 
+List<TvCategory> _parseCategoriesInIsolate(dynamic data) {
+  final dynamic decoded = data is String ? _decodeJsonInIsolate(data) : data;
+  final List<dynamic> list = decoded is List
+      ? decoded
+      : (decoded is Map ? decoded.values.toList(growable: false) : const <dynamic>[]);
+  final parsed = list
+      .whereType<Map>()
+      .map((e) => TvCategory.fromJson(Map<String, dynamic>.from(e)))
+      .where((e) => e.id.isNotEmpty)
+      .toList(growable: false);
+  return sortTvCategoriesSmart(parsed);
+}
+
+List<TvChannel> _parseChannelsInIsolate(dynamic data) {
+  final dynamic decoded = data is String ? _decodeJsonInIsolate(data) : data;
+  final List<dynamic> list = decoded is List
+      ? decoded
+      : (decoded is Map ? decoded.values.toList(growable: false) : const <dynamic>[]);
+  final parsed = list
+      .whereType<Map>()
+      .map((e) => TvChannel.fromJson(Map<String, dynamic>.from(e)))
+      .where((e) => e.id > 0 && e.name.isNotEmpty)
+      .toList(growable: false);
+  return sortTvChannelsSmart(parsed);
+}
+
 class TvSourceConfig {
   const TvSourceConfig({
     required this.server,
@@ -90,6 +116,43 @@ class XtreamTvService {
       <String, List<TvChannel>>{};
   static final Map<String, Future<dynamic>> _inFlight =
       <String, Future<dynamic>>{};
+  static bool _prewarmStarted = false;
+
+  /// Synchronous RAM peek so TvScreen renders channels on frame 1 (0ms wait).
+  List<TvCategory> peekMemoryCategories() =>
+      _memoryCategories[config.cacheNamespace] ?? const <TvCategory>[];
+
+  List<TvChannel> peekMemoryChannels({String? categoryId}) {
+    final all =
+        _memoryChannels['${config.cacheNamespace}|all'] ?? const <TvChannel>[];
+    if (categoryId == null || categoryId.isEmpty) return all;
+    return all
+        .where((c) => c.categoryId == categoryId)
+        .toList(growable: false);
+  }
+
+  /// Silently warms disk cache (and network if empty) in background isolates
+  /// after HomeScreen settles so opening the TV tab is instantaneous.
+  static Future<void> prewarmInBackground() async {
+    if (_prewarmStarted) return;
+    _prewarmStarted = true;
+    try {
+      await restoreActiveConfig();
+      final service = XtreamTvService();
+      if (!service.config.isConfigured) return;
+      final cached = await Future.wait([
+        service.readCachedCategories(),
+        service.readCachedChannels(),
+      ]);
+      final cachedChs = cached[1] as List<TvChannel>;
+      if (cachedChs.isEmpty) {
+        await Future.wait([
+          service.getCategories(),
+          service.getChannels(),
+        ]);
+      }
+    } catch (_) {}
+  }
 
   static Future<void> restoreActiveConfig() async {
     final prefs = await SharedPreferences.getInstance();
@@ -168,10 +231,9 @@ class XtreamTvService {
     if (file == null || !await file.exists()) return const <TvCategory>[];
     try {
       final content = await file.readAsString();
-      final raw = kIsWeb
-          ? _decodeJsonInIsolate(content)
-          : await compute(_decodeJsonInIsolate, content);
-      final list = _parseCategories(raw);
+      final list = kIsWeb
+          ? _parseCategoriesInIsolate(content)
+          : await compute(_parseCategoriesInIsolate, content);
       if (list.isNotEmpty) {
         _memoryCategories[config.cacheNamespace] = list;
       }
@@ -190,10 +252,9 @@ class XtreamTvService {
       if (file != null && await file.exists()) {
         try {
           final content = await file.readAsString();
-          final raw = kIsWeb
-              ? _decodeJsonInIsolate(content)
-              : await compute(_decodeJsonInIsolate, content);
-          all = _parseChannels(raw);
+          all = kIsWeb
+              ? _parseChannelsInIsolate(content)
+              : await compute(_parseChannelsInIsolate, content);
           if (all.isNotEmpty) {
             _memoryChannels[key] = all;
           }
@@ -264,10 +325,9 @@ class XtreamTvService {
         _endpoint,
         queryParameters: _query('get_live_categories'),
       );
-      final decoded = response.data is String && !kIsWeb
-          ? await compute(_decodeJsonInIsolate, response.data as String)
-          : response.data;
-      final categories = _parseCategories(decoded);
+      final categories = kIsWeb
+          ? _parseCategoriesInIsolate(response.data)
+          : await compute(_parseCategoriesInIsolate, response.data);
       if (categories.isNotEmpty) {
         _memoryCategories[cacheKey] = categories;
         unawaited(_saveCache('categories', response.data));
@@ -320,10 +380,9 @@ class XtreamTvService {
           isAll ? null : {'category_id': categoryId},
         ),
       );
-      final decoded = response.data is String && !kIsWeb
-          ? await compute(_decodeJsonInIsolate, response.data as String)
-          : response.data;
-      final channels = _parseChannels(decoded);
+      final channels = kIsWeb
+          ? _parseChannelsInIsolate(response.data)
+          : await compute(_parseChannelsInIsolate, response.data);
       if (isAll && channels.isNotEmpty) {
         _memoryChannels[memKey] = channels;
         unawaited(_saveCache('channels_all', response.data));

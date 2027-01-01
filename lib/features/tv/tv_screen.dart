@@ -88,6 +88,19 @@ class _TvScreenState extends ConsumerState<TvScreen>
     _tvPrefs.addListener(_onTvPrefsChanged);
     unawaited(_tvPrefs.ensureLoaded());
     tvLivePlaybackActive.addListener(_onPlaybackStateChanged);
+    // Synchronously hydrate from RAM if background pre-warm already completed
+    // so the TV grid appears immediately on frame 1 with zero spinner.
+    final memCats = _service.peekMemoryCategories();
+    final memChs = _service.peekMemoryChannels();
+    if (memCats.isNotEmpty) {
+      _categories = memCats;
+      _loadingCategories = false;
+    }
+    if (memChs.isNotEmpty) {
+      _allChannels = memChs;
+      _channels = _filterChannelsForSelected(memChs);
+      _loadingChannels = false;
+    }
     _loadInitial();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;

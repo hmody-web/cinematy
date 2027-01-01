@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/theme/app_theme.dart';
 import '../../widgets/network_image.dart';
 import 'tv_ios_native_video.dart';
+import 'tv_local_hls_proxy.dart';
 import 'tv_models.dart';
 import 'tv_preferences_store.dart';
 import 'tv_runtime_state.dart';
@@ -74,6 +75,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   // play smoothly AND enter automatic iOS Picture-in-Picture immediately when
   // the user leaves the app (just like Cinema Max), without switching engines.
   bool _useIosNativeVlcPlayer = !kIsWeb && Platform.isIOS;
+  String? _iosLocalProxyUrl;
   int _candidateIndex = 0;
   int _openGeneration = 0;
 
@@ -162,9 +164,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
       });
     }
 
-    if (!_useIosNativeVlcPlayer) {
-      _openCurrent();
-    }
+    _openCurrent();
     _scheduleControlsHide();
   }
 
@@ -298,15 +298,33 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     }
 
     if (_isIOS && _useIosNativeVlcPlayer) {
-      if (_iosController.isAttached) {
-        await _iosController.open(
-          _iosPrimaryUrl,
-          fallbackUrl: _iosFallbackUrl,
+      try {
+        final localUrl = await TvLocalHlsProxy.instance.prepareStream(
+          primaryTsUrl: _iosPrimaryUrl,
+          hlsUrl: _iosFallbackUrl,
           headers: XtreamTvService.streamHeaders,
         );
+        if (!mounted || gen != _openGeneration || !_useIosNativeVlcPlayer) {
+          return;
+        }
+        final hadView = _iosLocalProxyUrl != null;
+        setState(() {
+          _iosLocalProxyUrl = localUrl;
+          _playing = true;
+        });
+        if (hadView && _iosController.isAttached) {
+          await _iosController.open(localUrl);
+        }
+      } catch (_) {
+        if (mounted && gen == _openGeneration) {
+          setState(() {
+            _buffering = false;
+            _streamError = 'تعذر تجهيز البث لوضع PiP. جرّب التبديل إلى MPV.';
+          });
+        }
+      } finally {
+        _openingStream = false;
       }
-      if (mounted) setState(() => _playing = true);
-      _openingStream = false;
       return;
     }
 
@@ -422,15 +440,19 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
       await _player?.pause();
       setState(() {
         _useIosNativeVlcPlayer = true;
+        _iosLocalProxyUrl = null;
         _streamError = null;
         _buffering = true;
       });
+      await _openCurrent(candidateIndex: 0);
     } else {
       await _iosController.stopPip();
       await _iosController.pause();
+      TvLocalHlsProxy.instance.stopActiveSession();
       _initMpvPlayer();
       setState(() {
         _useIosNativeVlcPlayer = false;
+        _iosLocalProxyUrl = null;
         _streamError = null;
         _buffering = true;
       });
@@ -487,6 +509,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     if (_isIOS) {
       _iosController.stopPip();
       _iosController.dispose();
+      TvLocalHlsProxy.instance.stopActiveSession();
     }
     _stallTimer?.cancel();
     _bufferingSub?.cancel();
@@ -544,7 +567,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
                     isFavorite: isFavorite,
                     railVisible: _showRail,
                     engineLabel: _isIOS
-                        ? (_useIosNativeVlcPlayer ? 'VLC' : 'MPV')
+                        ? (_useIosNativeVlcPlayer ? 'PiP' : 'MPV')
                         : null,
                     onEngineToggle: _isIOS
                         ? () {
@@ -706,11 +729,9 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (_isIOS && _useIosNativeVlcPlayer)
+          if (_isIOS && _useIosNativeVlcPlayer && _iosLocalProxyUrl != null)
             TvIosNativeVideo(
-              url: _iosPrimaryUrl,
-              fallbackUrl: _iosFallbackUrl,
-              headers: XtreamTvService.streamHeaders,
+              url: _iosLocalProxyUrl!,
               controller: _iosController,
             )
           else if (_videoController != null)

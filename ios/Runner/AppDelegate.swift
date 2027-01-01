@@ -123,6 +123,8 @@ private final class CinematyAvPlayerView: NSObject,
 
   private var isPiPActive = false
   private var detachedForBackgroundAudio = false
+  private var videoCheckWorkItem: DispatchWorkItem?
+  private var openGeneration = 0
 
   init(
     frame: CGRect,
@@ -205,6 +207,7 @@ private final class CinematyAvPlayerView: NSObject,
   }
 
   deinit {
+    videoCheckWorkItem?.cancel()
     clearItemObservers()
     timeControlObs?.invalidate()
     pipPossibleObs?.invalidate()
@@ -358,6 +361,7 @@ private final class CinematyAvPlayerView: NSObject,
         self.emit("buffering", false)
         self.emit("playing", true)
         self.emit("error", nil)
+        self.scheduleVideoTrackCheck()
       case .waitingToPlayAtSpecifiedRate:
         self.emit("buffering", true)
       case .paused:
@@ -389,7 +393,27 @@ private final class CinematyAvPlayerView: NSObject,
     }
   }
 
+  private func scheduleVideoTrackCheck() {
+    videoCheckWorkItem?.cancel()
+    let gen = openGeneration
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, gen == self.openGeneration else { return }
+      guard self.player.timeControlStatus == .playing,
+            let item = self.player.currentItem else { return }
+      // If AVPlayer is playing audio but presentationSize stays 0x0 after 3.5s,
+      // the channel's video codec is unsupported by AVPlayer -> fallback to MPV.
+      if item.presentationSize.width < 2 || item.presentationSize.height < 2 {
+        self.player.pause()
+        self.emit("audioOnlyFallback", true)
+      }
+    }
+    videoCheckWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+  }
+
   private func open(urlString: String, headers: [String: String]) {
+    videoCheckWorkItem?.cancel()
+    openGeneration += 1
     clearItemObservers()
     emit("buffering", true)
     emit("error", nil)

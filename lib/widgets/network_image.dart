@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 
 import '../core/network/image_cache.dart';
 import '../core/theme/app_theme.dart';
-import 'shimmer.dart';
 
 String _stableImageCacheKey(String url) {
   final uri = Uri.tryParse(url.trim());
@@ -13,13 +12,15 @@ String _stableImageCacheKey(String url) {
   return uri.replace(query: '', fragment: '').toString();
 }
 
-class CinematyNetworkImage extends StatefulWidget {
+class CinematyNetworkImage extends StatelessWidget {
   const CinematyNetworkImage({
     super.key,
     required this.url,
     this.fit = BoxFit.cover,
     this.borderRadius = BorderRadius.zero,
     this.memCacheWidth = 480,
+    this.fallbackPreviewUrl,
+    this.fallbackMemCacheWidth = 320,
   });
 
   final String url;
@@ -27,64 +28,88 @@ class CinematyNetworkImage extends StatefulWidget {
   final BorderRadius borderRadius;
   final int memCacheWidth;
 
-  @override
-  State<CinematyNetworkImage> createState() => _CinematyNetworkImageState();
-}
-
-class _CinematyNetworkImageState extends State<CinematyNetworkImage>
-    with AutomaticKeepAliveClientMixin {
-  @override
-  bool get wantKeepAlive => true;
+  /// Optional already-cached lower-res image (e.g. posterUrl when loading
+  /// backdropUrl on DetailsScreen) displayed instantly on frame 0 so the user
+  /// never sees a blank loading box while the high-res cover arrives.
+  final String? fallbackPreviewUrl;
+  final int fallbackMemCacheWidth;
 
   @override
   Widget build(BuildContext context) {
-    super.build(context);
-    return ClipRRect(
-      borderRadius: widget.borderRadius,
-      child: widget.url.isEmpty
-          ? const _Placeholder()
-          : CachedNetworkImage(
-              imageUrl: widget.url,
-              cacheKey: _stableImageCacheKey(widget.url),
-              cacheManager: CinematyImageCacheManager.instance,
-              fit: widget.fit,
-              useOldImageOnUrlChange: true,
-              // لا نؤخر ظهور الصورة بأنيميشن fade بعد اكتمال التنزيل.
-              fadeInDuration: Duration.zero,
-              fadeOutDuration: Duration.zero,
-              memCacheWidth: widget.memCacheWidth,
-              maxWidthDiskCache: 1200,
-              maxHeightDiskCache: 1800,
-              imageBuilder: (_, provider) => Image(
-                image: provider,
-                fit: widget.fit,
-                gaplessPlayback: true,
-                filterQuality: FilterQuality.low,
-              ),
-              placeholder: (_, __) => const _Placeholder(loading: true),
-              errorWidget: (_, __, ___) => const _Placeholder(),
+    final trimmed = url.trim();
+    final preview = fallbackPreviewUrl?.trim();
+    final hasPreview =
+        preview != null && preview.isNotEmpty && preview != trimmed;
+
+    Widget buildPlaceholder() {
+      if (hasPreview) {
+        return CachedNetworkImage(
+          imageUrl: preview,
+          cacheKey: _stableImageCacheKey(preview),
+          cacheManager: CinematyImageCacheManager.instance,
+          fit: fit,
+          fadeInDuration: Duration.zero,
+          fadeOutDuration: Duration.zero,
+          memCacheWidth: fallbackMemCacheWidth,
+          imageBuilder: (_, provider) => Image(
+            image: provider,
+            fit: fit,
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.low,
+          ),
+          placeholder: (_, __) => const _StaticPlaceholder(),
+          errorWidget: (_, __, ___) => const _StaticPlaceholder(),
+        );
+      }
+      return const _StaticPlaceholder();
+    }
+
+    final child = trimmed.isEmpty
+        ? buildPlaceholder()
+        : CachedNetworkImage(
+            imageUrl: trimmed,
+            cacheKey: _stableImageCacheKey(trimmed),
+            cacheManager: CinematyImageCacheManager.instance,
+            fit: fit,
+            useOldImageOnUrlChange: true,
+            fadeInDuration: Duration.zero,
+            fadeOutDuration: Duration.zero,
+            memCacheWidth: memCacheWidth,
+            maxWidthDiskCache: 1200,
+            maxHeightDiskCache: 1800,
+            imageBuilder: (_, provider) => Image(
+              image: provider,
+              fit: fit,
+              gaplessPlayback: true,
+              filterQuality: FilterQuality.low,
             ),
-    );
+            placeholder: (_, __) => buildPlaceholder(),
+            errorWidget: (_, __, ___) =>
+                hasPreview ? buildPlaceholder() : const _StaticPlaceholder(error: true),
+          );
+
+    if (borderRadius == BorderRadius.zero) return child;
+    return ClipRRect(borderRadius: borderRadius, child: child);
   }
 }
 
-class _Placeholder extends StatelessWidget {
-  const _Placeholder({this.loading = false});
-  final bool loading;
+class _StaticPlaceholder extends StatelessWidget {
+  const _StaticPlaceholder({this.error = false});
+  final bool error;
 
   @override
   Widget build(BuildContext context) {
-    final box = Container(
-      color: AppColors.surfaceHigh,
-      alignment: Alignment.center,
-      child: loading
-          ? null
-          : Icon(
-              Icons.movie_creation_outlined,
-              color: Colors.white.withOpacity(.18),
-              size: 32,
-            ),
+    return DecoratedBox(
+      decoration: const BoxDecoration(color: AppColors.surfaceHigh),
+      child: error
+          ? Center(
+              child: Icon(
+                Icons.movie_creation_outlined,
+                color: Colors.white.withOpacity(.16),
+                size: 28,
+              ),
+            )
+          : const SizedBox.expand(),
     );
-    return loading ? CinematyShimmer(child: box) : box;
   }
 }

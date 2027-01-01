@@ -95,8 +95,8 @@ private enum CinematyVlcTeardown {
 
 /// Bridges VLCKit 4's VLCDrawable + VLCPictureInPictureDrawable +
 /// VLCPictureInPictureMediaControlling protocols so raw MPEG-TS (.ts) and HLS
-/// live IPTV streams render natively and enter iOS Picture-in-Picture
-/// automatically when the user leaves the app.
+/// live IPTV streams render natively via VLCSampleBufferDisplay and enter iOS
+/// Picture-in-Picture automatically when the user leaves the app.
 private final class CinematyVlcPipBridge: NSObject,
   VLCDrawable,
   VLCPictureInPictureDrawable,
@@ -108,22 +108,28 @@ private final class CinematyVlcPipBridge: NSObject,
   private weak var pipController: VLCPictureInPictureWindowControlling?
 
   private var isPiPStarted = false
+  private var autoInlinePipConfigured = false
   private var resignObserver: NSObjectProtocol?
   private var activeObserver: NSObjectProtocol?
+  private var timeObserver: NSObjectProtocol?
 
   var onStateChanged: ((VLCMediaPlayerState) -> Void)?
+  var onTimeAdvanced: (() -> Void)?
   var onPipChanged: ((Bool) -> Void)?
 
   override init() {
     super.init()
 
+    // Fallback only if iOS native automatic inline PiP could not be configured.
+    // When `canStartPictureInPictureAutomaticallyFromInline` is true, iOS starts
+    // PiP automatically without a conflicting manual startPictureInPicture() call.
     resignObserver = NotificationCenter.default.addObserver(
       forName: UIApplication.willResignActiveNotification,
       object: nil,
       queue: .main
     ) { [weak self] _ in
       guard let self else { return }
-      if self.isMediaPlaying(), !self.isPiPStarted {
+      if !self.autoInlinePipConfigured, self.isMediaPlaying(), !self.isPiPStarted {
         self.startPictureInPicture()
       }
     }
@@ -147,16 +153,36 @@ private final class CinematyVlcPipBridge: NSObject,
     if let obs = activeObserver {
       NotificationCenter.default.removeObserver(obs)
     }
+    if let obs = timeObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
   }
 
   func attach(mediaPlayer: VLCMediaPlayer, to hostView: UIView) {
+    if let obs = timeObserver {
+      NotificationCenter.default.removeObserver(obs)
+      timeObserver = nil
+    }
     self.hostView = hostView
     self.mediaPlayer = mediaPlayer
+    self.autoInlinePipConfigured = false
     mediaPlayer.delegate = self
     mediaPlayer.drawable = self
+
+    timeObserver = NotificationCenter.default.addObserver(
+      forName: Notification.Name("VLCMediaPlayerTimeChangedNotification"),
+      object: mediaPlayer,
+      queue: .main
+    ) { [weak self] _ in
+      self?.onTimeAdvanced?()
+    }
   }
 
   func detach() {
+    if let obs = timeObserver {
+      NotificationCenter.default.removeObserver(obs)
+      timeObserver = nil
+    }
     if isPiPStarted {
       pipController?.stopPictureInPicture()
       isPiPStarted = false
@@ -165,11 +191,13 @@ private final class CinematyVlcPipBridge: NSObject,
     mediaPlayer?.drawable = nil
     mediaPlayer = nil
     pipController = nil
+    autoInlinePipConfigured = false
   }
 
   func startPictureInPicture() {
     DispatchQueue.main.async { [weak self] in
       guard let self, let controller = self.pipController, !self.isPiPStarted else { return }
+      controller.invalidatePlaybackState()
       controller.startPictureInPicture()
     }
   }
@@ -183,8 +211,11 @@ private final class CinematyVlcPipBridge: NSObject,
 
   // MARK: - VLCDrawable
 
+  /// MUST attach synchronously on the main thread so VLCSampleBufferDisplay
+  /// and VLCPictureInPictureController.prepare: immediately see the displayView
+  /// inside an active UIWindow hierarchy.
   func addSubview(_ view: UIView) {
-    DispatchQueue.main.async { [weak self] in
+    let performAttach = { [weak self] in
       guard let host = self?.hostView else { return }
       for existing in host.subviews where existing !== view {
         existing.removeFromSuperview()
@@ -192,16 +223,24 @@ private final class CinematyVlcPipBridge: NSObject,
       view.frame = host.bounds
       view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
       host.addSubview(view)
+      host.layoutIfNeeded()
+    }
+    if Thread.isMainThread {
+      performAttach()
+    } else {
+      DispatchQueue.main.sync(execute: performAttach)
     }
   }
 
   func bounds() -> CGRect {
     if Thread.isMainThread {
-      return hostView?.bounds ?? .zero
+      let rect = hostView?.bounds ?? .zero
+      return (rect.width > 1 && rect.height > 1) ? rect : UIScreen.main.bounds
     }
     var result: CGRect = .zero
     DispatchQueue.main.sync {
-      result = self.hostView?.bounds ?? .zero
+      let rect = self.hostView?.bounds ?? .zero
+      result = (rect.width > 1 && rect.height > 1) ? rect : UIScreen.main.bounds
     }
     return result
   }
@@ -214,16 +253,19 @@ private final class CinematyVlcPipBridge: NSObject,
 
   func pictureInPictureReady() -> ((VLCPictureInPictureWindowControlling?) -> Void)? {
     return { [weak self] controller in
-      DispatchQueue.main.async {
+      let configure = {
         guard let self else { return }
         self.pipController = controller
 
-        // Enable iOS automatic PiP from inline playback when supported.
         if let obj = controller as? NSObject,
            obj.responds(to: NSSelectorFromString("avPipController")),
            let avPip = obj.value(forKey: "avPipController") as? AVPictureInPictureController {
           if #available(iOS 14.2, *) {
             avPip.canStartPictureInPictureAutomaticallyFromInline = true
+            self.autoInlinePipConfigured = true
+          }
+          if #available(iOS 15.0, *) {
+            avPip.requiresLinearPlayback = true
           }
         }
 
@@ -235,6 +277,11 @@ private final class CinematyVlcPipBridge: NSObject,
           }
         }
         controller?.invalidatePlaybackState()
+      }
+      if Thread.isMainThread {
+        configure()
+      } else {
+        DispatchQueue.main.async(execute: configure)
       }
     }
   }
@@ -293,6 +340,9 @@ private final class CinematyVlcPipBridge: NSObject,
 }
 
 private final class CinematyVlcContainerView: UIView {
+  var onReadyForPlayback: (() -> Void)?
+  private var didNotifyReady = false
+
   override init(frame: CGRect) {
     super.init(frame: frame)
     backgroundColor = .black
@@ -303,11 +353,27 @@ private final class CinematyVlcContainerView: UIView {
     fatalError("init(coder:) has not been implemented")
   }
 
+  var isReadyInWindow: Bool {
+    window != nil && bounds.width > 1 && bounds.height > 1
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    notifyIfReady()
+  }
+
   override func layoutSubviews() {
     super.layoutSubviews()
     for subview in subviews {
       subview.frame = bounds
     }
+    notifyIfReady()
+  }
+
+  private func notifyIfReady() {
+    guard !didNotifyReady, isReadyInWindow else { return }
+    didNotifyReady = true
+    onReadyForPlayback?()
   }
 }
 
@@ -322,7 +388,9 @@ private final class CinematyVlcPlayerView: NSObject, FlutterPlatformView {
   private var currentHeaders: [String: String] = [:]
   private var openGeneration = 0
   private var stallWorkItem: DispatchWorkItem?
-  private var isPlayingState = false
+  private var readyFallbackWorkItem: DispatchWorkItem?
+  private var hasActivePlayback = false
+  private var pendingStart = false
 
   init(
     frame: CGRect,
@@ -333,29 +401,62 @@ private final class CinematyVlcPlayerView: NSObject, FlutterPlatformView {
     container = CinematyVlcContainerView(frame: frame)
     super.init()
 
+    container.onReadyForPlayback = { [weak self] in
+      guard let self, self.pendingStart else { return }
+      self.pendingStart = false
+      self.readyFallbackWorkItem?.cancel()
+      self.startCurrentCandidate()
+    }
+
     bridge.onPipChanged = { [weak self] active in
       self?.emit("pipChanged", active)
+    }
+
+    bridge.onTimeAdvanced = { [weak self] in
+      guard let self else { return }
+      if !self.hasActivePlayback {
+        self.hasActivePlayback = true
+        self.stallWorkItem?.cancel()
+        self.emit("buffering", false)
+        self.emit("playing", true)
+        self.emit("error", nil)
+      }
     }
 
     bridge.onStateChanged = { [weak self] state in
       guard let self else { return }
       switch state {
-      case .opening, .buffering:
-        self.emit("buffering", true)
+      case .opening:
+        if !self.hasActivePlayback {
+          self.emit("buffering", true)
+        }
+      case .buffering:
+        // During live MPEG-TS playback VLCKit 4 fires .buffering frequently;
+        // once playback is running, do not show a blocking spinner or stall.
+        if !self.hasActivePlayback {
+          if self.player?.isPlaying == true && (self.player?.time.intValue ?? 0) > 0 {
+            self.hasActivePlayback = true
+            self.stallWorkItem?.cancel()
+            self.emit("buffering", false)
+            self.emit("playing", true)
+            self.emit("error", nil)
+          } else {
+            self.emit("buffering", true)
+          }
+        }
       case .playing:
         self.stallWorkItem?.cancel()
-        self.isPlayingState = true
+        self.hasActivePlayback = true
         self.emit("buffering", false)
         self.emit("playing", true)
         self.emit("error", nil)
       case .paused:
-        self.isPlayingState = false
         self.emit("playing", false)
       case .error:
-        self.isPlayingState = false
+        self.hasActivePlayback = false
         self.tryNextCandidateOrEmitError()
       case .stopped, .stopping:
-        self.isPlayingState = false
+        self.hasActivePlayback = false
       @unknown default:
         break
       }
@@ -412,6 +513,7 @@ private final class CinematyVlcPlayerView: NSObject, FlutterPlatformView {
 
   deinit {
     stallWorkItem?.cancel()
+    readyFallbackWorkItem?.cancel()
     channel?.setMethodCallHandler(nil)
     bridge.detach()
     CinematyVlcTeardown.stopAndRelease(player)
@@ -439,7 +541,6 @@ private final class CinematyVlcPlayerView: NSObject, FlutterPlatformView {
     appendUnique(primary)
     appendUnique(fallback)
 
-    // Add automatic .ts <-> .m3u8 alternate if not already present.
     if var comps = URLComponents(string: primary) {
       let path = comps.path
       let ext = (path as NSString).pathExtension.lowercased()
@@ -458,13 +559,32 @@ private final class CinematyVlcPlayerView: NSObject, FlutterPlatformView {
     candidateURLs = buildCandidates(primary: url, fallback: fallbackURL)
     candidateIndex = 0
     currentHeaders = headers
-    startCurrentCandidate()
+    hasActivePlayback = false
+    readyFallbackWorkItem?.cancel()
+
+    // Wait until Flutter attaches container to a UIWindow with real bounds so
+    // VLCSampleBufferDisplay and AVPictureInPictureController bind cleanly.
+    if container.isReadyInWindow {
+      pendingStart = false
+      startCurrentCandidate()
+    } else {
+      pendingStart = true
+      emit("buffering", true)
+      let fallbackWork = DispatchWorkItem { [weak self] in
+        guard let self, self.pendingStart else { return }
+        self.pendingStart = false
+        self.startCurrentCandidate()
+      }
+      readyFallbackWorkItem = fallbackWork
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: fallbackWork)
+    }
   }
 
   private func startCurrentCandidate() {
     stallWorkItem?.cancel()
     openGeneration += 1
     let gen = openGeneration
+    hasActivePlayback = false
 
     emit("buffering", true)
     emit("error", nil)
@@ -476,42 +596,55 @@ private final class CinematyVlcPlayerView: NSObject, FlutterPlatformView {
       return
     }
 
-    // Ensure audio session stays active for live playback & PiP.
+    // Activate playback audio session BEFORE creating VLCMediaPlayer & PiP.
     do {
       let session = AVAudioSession.sharedInstance()
       try session.setCategory(.playback, mode: .moviePlayback, options: [])
       try session.setActive(true)
     } catch {}
 
-    // VLCKit 4.0.0a22-a26 workaround: create a fresh VLCMediaPlayer per channel
-    // so the vout display view always attaches reliably without black screens.
+    // Create a fresh VLCMediaPlayer per channel to avoid VLCKit 4 black-screen
+    // vout reuse issues on live MPEG-TS zapping.
     let oldPlayer = player
     bridge.detach()
     CinematyVlcTeardown.stopAndRelease(oldPlayer)
 
-    let newPlayer = VLCMediaPlayer()
+    let userAgent = currentHeaders["User-Agent"] ?? "VLC/3.0.20 LibVLC/3.0.20"
+    let newPlayer = VLCMediaPlayer(options: [
+      "--http-user-agent=\(userAgent)",
+      "--network-caching=1500",
+      "--live-caching=1500",
+      "--http-reconnect",
+      "--clock-jitter=0",
+      "--clock-synchro=0",
+    ])
     player = newPlayer
     bridge.attach(mediaPlayer: newPlayer, to: container)
 
-    let userAgent = currentHeaders["User-Agent"] ?? "VLC/3.0.20 LibVLC/3.0.20"
     let media = VLCMedia(url: mediaURL)
-    media.addOptions([
-      "network-caching": 1500,
-      "live-caching": 1500,
-      "http-reconnect": true,
-      "http-user-agent": userAgent,
-    ])
+    media.addOption(":network-caching=1500")
+    media.addOption(":live-caching=1500")
+    media.addOption(":http-reconnect")
+    media.addOption(":http-user-agent=\(userAgent)")
     newPlayer.media = media
     newPlayer.play()
 
     let work = DispatchWorkItem { [weak self] in
       guard let self, gen == self.openGeneration else { return }
-      if !self.isPlayingState {
-        self.tryNextCandidateOrEmitError()
+      let actuallyPlaying =
+        self.hasActivePlayback ||
+        (self.player?.isPlaying == true) ||
+        ((self.player?.time.intValue ?? 0) > 0)
+      if actuallyPlaying {
+        self.hasActivePlayback = true
+        self.emit("buffering", false)
+        self.emit("playing", true)
+        return
       }
+      self.tryNextCandidateOrEmitError()
     }
     stallWorkItem = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 7.0, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 12.0, execute: work)
   }
 
   private func tryNextCandidateOrEmitError() {

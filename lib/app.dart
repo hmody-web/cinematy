@@ -7,17 +7,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/theme/app_theme.dart';
 import 'features/activation/activation_gate.dart';
 import 'features/shell/cinematy_shell.dart';
+import 'features/tv/tv_pip_coordinator.dart';
 import 'providers.dart';
 import 'widgets/cinematy_backdrop.dart';
 import 'widgets/glass_navigation_bar.dart';
 
-final _cinematyNavigatorKey = GlobalKey<NavigatorState>();
+final cinematyNavigatorKey = GlobalKey<NavigatorState>();
 
 class CinematyApp extends ConsumerWidget {
   const CinematyApp({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    TvPipCoordinator.instance.init(cinematyNavigatorKey);
     final settings = ref.watch(appSettingsProvider);
     return MaterialApp(
       debugShowCheckedModeBanner: false,
@@ -25,7 +27,7 @@ class CinematyApp extends ConsumerWidget {
       theme: AppTheme.dark(settings.fontFamily),
       locale: const Locale('ar'),
       supportedLocales: const [Locale('ar')],
-      navigatorKey: _cinematyNavigatorKey,
+      navigatorKey: cinematyNavigatorKey,
       navigatorObservers: [nativeIosTabBarRouteObserver],
       localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,
@@ -46,9 +48,6 @@ class CinematyApp extends ConsumerWidget {
 
         if (!kIsWeb) return content;
 
-        // Chrome is our isolated TV preview. Give every screen larger TV
-        // typography and one global remote handler. Native Android/iOS never
-        // enter this branch, so their layout and input behaviour are untouched.
         final media = MediaQuery.of(context);
         content = MediaQuery(
           data: media.copyWith(
@@ -72,7 +71,7 @@ class CinematyApp extends ConsumerWidget {
                   key == LogicalKeyboardKey.backspace ||
                   (key == LogicalKeyboardKey.arrowLeft &&
                       HardwareKeyboard.instance.isAltPressed)) {
-                _cinematyNavigatorKey.currentState?.maybePop();
+                cinematyNavigatorKey.currentState?.maybePop();
                 return KeyEventResult.handled;
               }
 
@@ -95,8 +94,6 @@ class CinematyApp extends ConsumerWidget {
                 }
               }
 
-              // Enter/Select/Space are handled by Flutter's ActivateIntent on
-              // the focused InkWell/Button, matching a TV remote OK button.
               return KeyEventResult.ignored;
             },
             child: content,

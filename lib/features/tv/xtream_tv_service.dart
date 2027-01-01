@@ -246,8 +246,8 @@ class XtreamTvService {
   Future<List<TvChannel>> readCachedChannels({String? categoryId}) async {
     await _syncConfig();
     final key = '${config.cacheNamespace}|all';
-    var all = _memoryChannels[key];
-    if (all == null || all.isEmpty) {
+    List<TvChannel> all = _memoryChannels[key] ?? const <TvChannel>[];
+    if (all.isEmpty) {
       final file = await _cacheFile('channels_all');
       if (file != null && await file.exists()) {
         try {
@@ -261,8 +261,6 @@ class XtreamTvService {
         } catch (_) {
           all = const <TvChannel>[];
         }
-      } else {
-        all = const <TvChannel>[];
       }
     }
     if (categoryId == null || categoryId.isEmpty) return all;

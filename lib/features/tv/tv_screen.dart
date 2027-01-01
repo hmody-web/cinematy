@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/navigation/cinematy_page_route.dart';
+import '../../core/network/image_cache.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/stores/app_settings_store.dart';
 import '../../providers.dart';
@@ -36,12 +37,15 @@ class TvScreen extends ConsumerStatefulWidget {
 class _TvScreenState extends ConsumerState<TvScreen>
     with AutomaticKeepAliveClientMixin {
   static const String _kFavoritesFilterId = '__cinematy_favorites__';
+  static const int _kInitialVisibleCount = 36;
+  static const int _kPageIncrement = 36;
 
   final XtreamTvService _service = XtreamTvService();
   final FootballMatchesService _matchesService = FootballMatchesService();
   final SportsMatchHeroService _heroService = SportsMatchHeroService();
   final TextEditingController _searchController = TextEditingController();
   final PageController _heroPageController = PageController();
+  final ScrollController _scrollController = ScrollController();
   final TvPreferencesStore _tvPrefs = TvPreferencesStore.instance;
 
   Timer? _searchDebounce;
@@ -60,6 +64,10 @@ class _TvScreenState extends ConsumerState<TvScreen>
   int _requestSerial = 0;
   bool _editMode = false;
   int _prefsVersion = 0;
+  int _visibleLimit = _kInitialVisibleCount;
+  final Map<String, List<TvChannel>> _channelsByCategory = <String, List<TvChannel>>{};
+  final Map<String, List<TvGridEntry>> _categoryEntriesCache = <String, List<TvGridEntry>>{};
+  List<TvChannel>? _indexedAllChannelsRef;
   List<TvGridEntry>? _cachedGridEntries;
   List<TvChannel>? _cachedChannelsRef;
   List<TvCategory>? _cachedCategoriesRef;
@@ -85,6 +93,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
     _settings = ref.read(appSettingsProvider);
     _lastTvProfileId = _settings.activeTvProfileId;
     _settings.addListener(_onSettingsChanged);
+    _scrollController.addListener(_onGridScroll);
     _tvPrefs.addListener(_onTvPrefsChanged);
     unawaited(_tvPrefs.ensureLoaded());
     tvLivePlaybackActive.addListener(_onPlaybackStateChanged);
@@ -113,9 +122,46 @@ class _TvScreenState extends ConsumerState<TvScreen>
     });
   }
 
+  void _onGridScroll() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (pos.pixels >= pos.maxScrollExtent - 650) {
+      final total = _gridEntries.length;
+      if (_visibleLimit < total) {
+        setState(() {
+          _visibleLimit = (_visibleLimit + _kPageIncrement).clamp(0, total);
+        });
+      }
+    }
+  }
+
+  void _prefetchVisibleLogos(List<TvGridEntry> entries) {
+    if (kIsWeb || entries.isEmpty) return;
+    final urls = <String>[];
+    for (final entry in entries.take(24)) {
+      if (entry.isFolder) {
+        for (final icon in entry.folder!.previewIcons.take(2)) {
+          if (icon.trim().isNotEmpty) urls.add(icon.trim());
+        }
+      } else {
+        final icon = entry.channel?.icon.trim() ?? '';
+        if (icon.isNotEmpty) urls.add(icon);
+      }
+      if (urls.length >= 24) break;
+    }
+    for (final url in urls) {
+      unawaited(
+        CinematyImageCacheManager.instance
+            .downloadFile(url)
+            .then<void>((_) {}, onError: (_, __) {}),
+      );
+    }
+  }
+
   void _onTvPrefsChanged() {
     _prefsVersion++;
     _cachedGridEntries = null;
+    _categoryEntriesCache.clear();
     if (mounted) setState(() {});
   }
 
@@ -180,6 +226,9 @@ class _TvScreenState extends ConsumerState<TvScreen>
     _heroRefreshTimer?.cancel();
     _heroEnrichDelay?.cancel();
     _heroAutoPageTimer?.cancel();
+    _scrollController
+      ..removeListener(_onGridScroll)
+      ..dispose();
     _heroPageController.dispose();
     _searchController.dispose();
     super.dispose();
@@ -509,20 +558,38 @@ class _TvScreenState extends ConsumerState<TvScreen>
         });
       }
 
-      // If "الكل" has no cached channels yet, fetch the top priority category
-      // (typically beIN / Sports, ~50 channels, <0.5s) so the grid populates
-      // right away while the full list finishes downloading in the background.
+      // If "الكل" has no cached channels yet, fetch the top 4 categories in
+      // parallel so the viewport AND below-the-fold fill immediately with
+      // diverse folders & channels (not just 3 beIN folders), while the full
+      // list finishes downloading in the background.
       if (_channels.isEmpty && cats.isNotEmpty) {
         unawaited(() async {
           try {
-            final quick = await _service.getChannels(categoryId: cats.first.id);
+            final initialCats = cats.take(4).toList(growable: false);
+            final batches = await Future.wait(
+              initialCats.map(
+                (c) => _service
+                    .getChannels(categoryId: c.id)
+                    .catchError((_) => const <TvChannel>[]),
+              ),
+            );
             if (!mounted || serial != _requestSerial) return;
-            if (_allChannels.isEmpty && quick.isNotEmpty) {
-              setState(() {
-                _channels = quick;
-                _loadingChannels = false;
-                _error = null;
-              });
+            if (_allChannels.isEmpty) {
+              final merged = <TvChannel>[];
+              final seen = <int>{};
+              for (final batch in batches) {
+                for (final ch in batch) {
+                  if (seen.add(ch.id)) merged.add(ch);
+                }
+              }
+              if (merged.isNotEmpty) {
+                setState(() {
+                  _channels = merged;
+                  _loadingChannels = false;
+                  _error = null;
+                });
+                _prefetchVisibleLogos(_gridEntries);
+              }
             }
           } catch (_) {}
         }());
@@ -548,13 +615,22 @@ class _TvScreenState extends ConsumerState<TvScreen>
     }
   }
 
+  void _ensureCategoryIndex(List<TvChannel> source) {
+    if (identical(_indexedAllChannelsRef, source)) return;
+    _indexedAllChannelsRef = source;
+    _channelsByCategory.clear();
+    _categoryEntriesCache.clear();
+    for (final ch in source) {
+      (_channelsByCategory[ch.categoryId] ??= <TvChannel>[]).add(ch);
+    }
+  }
+
   List<TvChannel> _filterChannelsForSelected(List<TvChannel> source) {
+    _ensureCategoryIndex(source);
     if (_selectedCategory == null || _selectedCategory == _kFavoritesFilterId) {
       return source;
     }
-    return source
-        .where((c) => c.categoryId == _selectedCategory)
-        .toList(growable: false);
+    return _channelsByCategory[_selectedCategory!] ?? const <TvChannel>[];
   }
 
   Future<void> _selectCategory(String? id) async {
@@ -563,6 +639,7 @@ class _TvScreenState extends ConsumerState<TvScreen>
     if (_allChannels.isNotEmpty) {
       setState(() {
         _selectedCategory = id;
+        _visibleLimit = _kInitialVisibleCount;
         _channels = _filterChannelsForSelected(_allChannels);
         _loadingChannels = false;
         _error = null;
@@ -596,7 +673,12 @@ class _TvScreenState extends ConsumerState<TvScreen>
   void _onSearch(String value) {
     _searchDebounce?.cancel();
     _searchDebounce = Timer(const Duration(milliseconds: 180), () {
-      if (mounted) setState(() => _query = value.trim().toLowerCase());
+      if (mounted) {
+        setState(() {
+          _query = value.trim().toLowerCase();
+          _visibleLimit = _kInitialVisibleCount;
+        });
+      }
     });
   }
 
@@ -622,21 +704,28 @@ class _TvScreenState extends ConsumerState<TvScreen>
         groupIntoFolders: false,
       );
     } else {
-      final entries = TvSmartOrganizer.buildHomeEntries(
-        channels: _channels,
-        categories: _categories,
-        prefs: _tvPrefs,
-        groupIntoFolders: true,
-      );
-      if (_selectedCategory == _kFavoritesFilterId) {
-        result = entries.where((entry) {
-          if (entry.isFolder) {
-            return _tvPrefs.isFolderFavorite(entry.folder!.id);
-          }
-          return _tvPrefs.isChannelFavorite(entry.channel!.id);
-        }).toList(growable: false);
+      final cacheKey = '${_selectedCategory ?? '__all__'}#$_prefsVersion#${_channels.length}';
+      final memoized = _categoryEntriesCache[cacheKey];
+      if (memoized != null) {
+        result = memoized;
       } else {
-        result = entries;
+        final entries = TvSmartOrganizer.buildHomeEntries(
+          channels: _channels,
+          categories: _categories,
+          prefs: _tvPrefs,
+          groupIntoFolders: true,
+        );
+        if (_selectedCategory == _kFavoritesFilterId) {
+          result = entries.where((entry) {
+            if (entry.isFolder) {
+              return _tvPrefs.isFolderFavorite(entry.folder!.id);
+            }
+            return _tvPrefs.isChannelFavorite(entry.channel!.id);
+          }).toList(growable: false);
+        } else {
+          result = entries;
+        }
+        _categoryEntriesCache[cacheKey] = result;
       }
     }
 
@@ -729,6 +818,8 @@ class _TvScreenState extends ConsumerState<TvScreen>
         },
         child: CustomScrollView(
           key: const PageStorageKey('tv-scroll'),
+          controller: _scrollController,
+          cacheExtent: 450,
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
             if (!_settings.hideTvScoreboard && (_heroLoading || _heroes.isNotEmpty))
@@ -920,7 +1011,9 @@ class _TvScreenState extends ConsumerState<TvScreen>
                         child: childCard,
                       );
                     },
-                    childCount: entries.length,
+                    childCount: entries.length > _visibleLimit
+                        ? _visibleLimit
+                        : entries.length,
                   ),
                 ),
               ),

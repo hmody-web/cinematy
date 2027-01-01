@@ -109,12 +109,14 @@ class TvIosNativeVideo extends StatelessWidget {
     required this.url,
     this.fallbackUrl,
     this.headers,
+    this.reattach = false,
     required this.controller,
   });
 
   final String url;
   final String? fallbackUrl;
   final Map<String, String>? headers;
+  final bool reattach;
   final TvIosNativeVideoController controller;
 
   @override
@@ -124,6 +126,7 @@ class TvIosNativeVideo extends StatelessWidget {
       viewType: 'cinematy/tv_native_player',
       creationParams: <String, dynamic>{
         'url': url,
+        'reattach': reattach,
         if (fallbackUrl != null && fallbackUrl!.isNotEmpty)
           'fallbackUrl': fallbackUrl,
         if (headers != null && headers!.isNotEmpty) 'headers': headers,

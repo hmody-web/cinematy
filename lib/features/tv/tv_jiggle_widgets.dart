@@ -1,13 +1,11 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/theme/app_theme.dart';
 
-/// Wraps any TV card or folder tile with an iOS-style jiggle/wobble animation
-/// when [jiggling] is true.
-class TvJiggleWrapper extends StatefulWidget {
+/// Lightweight iOS-style jiggle wrapper that creates ZERO AnimationControllers
+/// when [jiggling] is false, and uses a GPU-isolated RepaintBoundary when active.
+class TvJiggleWrapper extends StatelessWidget {
   const TvJiggleWrapper({
     super.key,
     required this.jiggling,
@@ -20,10 +18,23 @@ class TvJiggleWrapper extends StatefulWidget {
   final Widget child;
 
   @override
-  State<TvJiggleWrapper> createState() => _TvJiggleWrapperState();
+  Widget build(BuildContext context) {
+    if (!jiggling) return child;
+    return _ActiveJiggle(index: index, child: child);
+  }
 }
 
-class _TvJiggleWrapperState extends State<TvJiggleWrapper>
+class _ActiveJiggle extends StatefulWidget {
+  const _ActiveJiggle({required this.index, required this.child});
+
+  final int index;
+  final Widget child;
+
+  @override
+  State<_ActiveJiggle> createState() => _ActiveJiggleState();
+}
+
+class _ActiveJiggleState extends State<_ActiveJiggle>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
 
@@ -32,22 +43,8 @@ class _TvJiggleWrapperState extends State<TvJiggleWrapper>
     super.initState();
     _controller = AnimationController(
       vsync: this,
-      duration: Duration(milliseconds: 240 + (widget.index % 3) * 35),
-    );
-    if (widget.jiggling) {
-      _controller.repeat(reverse: true);
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant TvJiggleWrapper oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.jiggling && !_controller.isAnimating) {
-      _controller.repeat(reverse: true);
-    } else if (!widget.jiggling && _controller.isAnimating) {
-      _controller.stop();
-      _controller.value = 0.5;
-    }
+      duration: Duration(milliseconds: 280 + (widget.index % 3) * 40),
+    )..repeat(reverse: true);
   }
 
   @override
@@ -58,22 +55,19 @@ class _TvJiggleWrapperState extends State<TvJiggleWrapper>
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.jiggling) return widget.child;
     final phaseSign = widget.index.isEven ? 1.0 : -1.0;
-    return AnimatedBuilder(
-      animation: _controller,
-      child: widget.child,
-      builder: (context, child) {
-        final angle = ((_controller.value - 0.5) * 2.0) * 0.026 * phaseSign;
-        final dy = math.sin(_controller.value * math.pi * 2) * 0.9;
-        return Transform.translate(
-          offset: Offset(0, dy),
-          child: Transform.rotate(
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _controller,
+        child: widget.child,
+        builder: (context, child) {
+          final angle = ((_controller.value - 0.5) * 2.0) * 0.022 * phaseSign;
+          return Transform.rotate(
             angle: angle,
             child: child,
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }
@@ -157,9 +151,11 @@ class TvReorderBanner extends StatelessWidget {
   }
 }
 
-/// Wraps a grid tile with DragTarget + Draggable support during edit mode,
-/// and triggers edit mode via long-press when not yet editing.
-class TvDraggableGridTile<T extends Object> extends StatefulWidget {
+/// Smooth 60fps DragTarget + Draggable tile:
+/// - Zero animation overhead when not in edit mode.
+/// - RepaintBoundary-isolated drag feedback without expensive dynamic shadows.
+/// - Instant non-animated target highlight so dragging never stutters.
+class TvDraggableGridTile<T extends Object> extends StatelessWidget {
   const TvDraggableGridTile({
     super.key,
     required this.itemId,
@@ -178,77 +174,67 @@ class TvDraggableGridTile<T extends Object> extends StatefulWidget {
   final Widget child;
 
   @override
-  State<TvDraggableGridTile<T>> createState() => _TvDraggableGridTileState<T>();
-}
-
-class _TvDraggableGridTileState<T extends Object>
-    extends State<TvDraggableGridTile<T>> {
-  bool _hovered = false;
-
-  @override
   Widget build(BuildContext context) {
-    if (!widget.editMode) {
-      return GestureDetector(
-        onLongPress: () {
-          HapticFeedback.mediumImpact();
-          widget.onEnterEditMode();
-        },
-        child: widget.child,
+    if (!editMode) {
+      return RepaintBoundary(
+        child: GestureDetector(
+          onLongPress: () {
+            HapticFeedback.mediumImpact();
+            onEnterEditMode();
+          },
+          child: child,
+        ),
       );
     }
 
     return DragTarget<T>(
-      onWillAcceptWithDetails: (details) {
-        final accept = details.data != widget.itemId;
-        if (accept && !_hovered) {
-          setState(() => _hovered = true);
-        }
-        return accept;
-      },
-      onLeave: (_) {
-        if (_hovered) setState(() => _hovered = false);
-      },
+      onWillAcceptWithDetails: (details) => details.data != itemId,
       onAcceptWithDetails: (details) {
-        if (_hovered) setState(() => _hovered = false);
         HapticFeedback.selectionClick();
-        widget.onReorder(details.data, widget.itemId);
+        onReorder(details.data, itemId);
       },
       builder: (context, candidateData, rejectedData) {
-        final isHighlighted = _hovered || candidateData.isNotEmpty;
+        final isHighlighted = candidateData.isNotEmpty;
         return LayoutBuilder(
           builder: (context, constraints) {
             return Draggable<T>(
-              data: widget.itemId,
+              data: itemId,
               onDragStarted: () => HapticFeedback.lightImpact(),
-              feedback: Material(
-                color: Colors.transparent,
-                elevation: 14,
-                borderRadius: BorderRadius.circular(20),
-                child: SizedBox(
-                  width: constraints.maxWidth,
-                  height: constraints.maxHeight,
-                  child: Transform.scale(
-                    scale: 1.05,
-                    child: Opacity(opacity: 0.94, child: widget.child),
+              feedback: RepaintBoundary(
+                child: Material(
+                  color: Colors.transparent,
+                  child: SizedBox(
+                    width: constraints.maxWidth,
+                    height: constraints.maxHeight,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: AppColors.redBright.withOpacity(.85),
+                          width: 2,
+                        ),
+                      ),
+                      child: child,
+                    ),
                   ),
                 ),
               ),
               childWhenDragging: Opacity(
-                opacity: 0.28,
-                child: widget.child,
+                opacity: 0.25,
+                child: child,
               ),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
+              child: DecoratedBox(
+                position: DecorationPosition.foreground,
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(22),
+                  borderRadius: BorderRadius.circular(20),
                   border: isHighlighted
                       ? Border.all(color: AppColors.redBright, width: 2.2)
                       : null,
                 ),
                 child: TvJiggleWrapper(
-                  jiggling: widget.editMode,
-                  index: widget.index,
-                  child: widget.child,
+                  jiggling: true,
+                  index: index,
+                  child: child,
                 ),
               ),
             );

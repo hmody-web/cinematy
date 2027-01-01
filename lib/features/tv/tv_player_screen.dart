@@ -14,6 +14,7 @@ import '../../widgets/network_image.dart';
 import 'tv_ios_native_video.dart';
 import 'tv_local_hls_proxy.dart';
 import 'tv_models.dart';
+import 'tv_pip_coordinator.dart';
 import 'tv_preferences_store.dart';
 import 'tv_runtime_state.dart';
 import 'tv_system_pip.dart';
@@ -26,12 +27,16 @@ class TvPlayerScreen extends StatefulWidget {
     required this.channels,
     required this.service,
     this.variants = const [],
+    this.reattachActivePip = false,
+    this.initialLocalProxyUrl,
   });
 
   final TvChannel channel;
   final List<TvChannel> channels;
   final XtreamTvService service;
   final List<TvChannel> variants;
+  final bool reattachActivePip;
+  final String? initialLocalProxyUrl;
 
   @override
   State<TvPlayerScreen> createState() => _TvPlayerScreenState();
@@ -72,11 +77,12 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   bool _userPaused = false;
   bool _openingStream = false;
 
-  // On iOS, use native VLCKit 4 by default so raw .ts / .m3u8 IPTV channels
-  // play smoothly AND enter automatic iOS Picture-in-Picture immediately when
-  // the user leaves the app (just like Cinema Max), without switching engines.
   bool _useIosNativeVlcPlayer = !kIsWeb && Platform.isIOS;
   String? _iosLocalProxyUrl;
+  bool _iosReattachMode = false;
+  bool _poppingForPip = false;
+  bool _keepingPipAlive = false;
+  bool _triedTransmuxRetry = false;
   int _candidateIndex = 0;
   int _openGeneration = 0;
 
@@ -150,6 +156,15 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
             _showControls = true;
           }
         });
+        if (value && _poppingForPip) {
+          _poppingForPip = false;
+          _keepingPipAlive = true;
+          // Exit TvPlayerScreen so the user can browse Cinematy freely while PiP floats.
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+          return;
+        }
         if (!value) {
           _enterTrueFullscreen();
           _scheduleControlsHide();
@@ -164,14 +179,48 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
         }
       });
       _iosAudioOnlySub = _iosController.audioOnlyFallbackStream.listen((_) {
-        if (mounted && _useIosNativeVlcPlayer) {
+        if (!mounted || !_useIosNativeVlcPlayer) return;
+        // First retry via live TS -> fMP4 transmuxing (fixes unmarked HEVC channels)
+        // before ever falling back to MPV.
+        if (!_triedTransmuxRetry) {
+          _triedTransmuxRetry = true;
+          unawaited(_openCurrent(candidateIndex: 0, forceTransmuxTs: true));
+        } else {
           unawaited(_toggleIosPlayerEngine());
         }
       });
     }
 
-    _openCurrent();
+    if (_isIOS &&
+        widget.reattachActivePip &&
+        widget.initialLocalProxyUrl != null &&
+        widget.initialLocalProxyUrl!.isNotEmpty) {
+      _iosReattachMode = true;
+      _iosLocalProxyUrl = widget.initialLocalProxyUrl;
+      _buffering = false;
+      _playing = true;
+      _savePipSessionSnapshot(widget.initialLocalProxyUrl!);
+    } else {
+      // If a different PiP session was floating when opening a new channel, stop it first.
+      if (_isIOS && TvPipCoordinator.instance.hasActiveSession) {
+        unawaited(TvPipCoordinator.instance.stopActivePipIfAny());
+      }
+      _openCurrent();
+    }
     _scheduleControlsHide();
+  }
+
+  void _savePipSessionSnapshot(String localProxyUrl) {
+    if (!_isIOS) return;
+    TvPipCoordinator.instance.setActiveSession(
+      TvActivePipSession(
+        channel: _current,
+        channels: widget.channels,
+        variants: widget.variants,
+        service: widget.service,
+        localProxyUrl: localProxyUrl,
+      ),
+    );
   }
 
   void _onPrefsChanged() {
@@ -221,7 +270,9 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     _previousImageCacheMaximumBytes = cache.maximumSizeBytes;
     if (cache.maximumSize > 80) cache.maximumSize = 80;
     const targetBytes = 24 * 1024 * 1024;
-    if (cache.maximumSizeBytes > targetBytes) cache.maximumSizeBytes = targetBytes;
+    if (cache.maximumSizeBytes > targetBytes) {
+      cache.maximumSizeBytes = targetBytes;
+    }
     cache.clearLiveImages();
     if (mounted) setState(() {});
   }
@@ -285,14 +336,19 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     if (state == AppLifecycleState.resumed && !_pipMode) {
       _enterTrueFullscreen();
     }
-    // On iOS, native VLCKit 4 sets canStartPictureInPictureAutomaticallyFromInline
-    // so iOS enters PiP automatically without a conflicting manual startPip() call.
   }
 
-  Future<void> _openCurrent({int candidateIndex = 0}) async {
+  Future<void> _openCurrent({
+    int candidateIndex = 0,
+    bool forceTransmuxTs = false,
+  }) async {
     _userPaused = false;
     _openingStream = true;
+    _iosReattachMode = false;
     _candidateIndex = candidateIndex;
+    if (!forceTransmuxTs) {
+      _triedTransmuxRetry = false;
+    }
     final gen = ++_openGeneration;
     _stallTimer?.cancel();
 
@@ -305,14 +361,21 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
 
     if (_isIOS && _useIosNativeVlcPlayer) {
       try {
+        final preferTransmux = forceTransmuxTs ||
+            TvLocalHlsProxy.isLikelyHevcChannelName(_current.name);
+        if (preferTransmux) {
+          _triedTransmuxRetry = true;
+        }
         final localUrl = await TvLocalHlsProxy.instance.prepareStream(
           primaryTsUrl: _iosPrimaryUrl,
           hlsUrl: _iosFallbackUrl,
           headers: XtreamTvService.streamHeaders,
+          preferTransmuxTs: preferTransmux,
         );
         if (!mounted || gen != _openGeneration || !_useIosNativeVlcPlayer) {
           return;
         }
+        _savePipSessionSnapshot(localUrl);
         final hadView = _iosLocalProxyUrl != null;
         setState(() {
           _iosLocalProxyUrl = localUrl;
@@ -348,7 +411,9 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
       );
 
       _stallTimer = Timer(const Duration(seconds: 6), () {
-        if (!mounted || gen != _openGeneration || _useIosNativeVlcPlayer) return;
+        if (!mounted || gen != _openGeneration || _useIosNativeVlcPlayer) {
+          return;
+        }
         final isPlaying = _player?.state.playing ?? false;
         final isBuffering = _player?.state.buffering ?? true;
         if (!isPlaying || isBuffering) {
@@ -454,6 +519,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     } else {
       await _iosController.stopPip();
       await _iosController.pause();
+      TvPipCoordinator.instance.clearSession();
       TvLocalHlsProxy.instance.stopActiveSession();
       _initMpvPlayer();
       setState(() {
@@ -468,10 +534,17 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
 
   Future<void> _enterPip() async {
     if (_isIOS) {
+      _poppingForPip = true;
+      if (_iosLocalProxyUrl != null) {
+        _savePipSessionSnapshot(_iosLocalProxyUrl!);
+      }
       if (!_useIosNativeVlcPlayer) {
         await _toggleIosPlayerEngine();
-        Future<void>.delayed(const Duration(milliseconds: 850), () {
+        Future<void>.delayed(const Duration(milliseconds: 900), () {
           if (mounted && _useIosNativeVlcPlayer) {
+            if (_iosLocalProxyUrl != null) {
+              _savePipSessionSnapshot(_iosLocalProxyUrl!);
+            }
             _iosController.startPip();
           }
         });
@@ -490,7 +563,6 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
         : widget.channels
             .where((item) => item.name.toLowerCase().contains(q))
             .toList(growable: false);
-    // Keep favorited channels pinned at the top of the player channel rail too.
     final sorted = List<TvChannel>.from(base);
     sorted.sort((a, b) {
       final fa = _tvPrefs.isChannelFavorite(a.id);
@@ -510,12 +582,17 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   void dispose() {
     _tvPrefs.removeListener(_onPrefsChanged);
     WidgetsBinding.instance.removeObserver(this);
-    tvLivePlaybackActive.value = false;
-    TvSystemPip.setActive(false);
+    if (!_keepingPipAlive) {
+      tvLivePlaybackActive.value = false;
+      TvSystemPip.setActive(false);
+      if (_isIOS) {
+        _iosController.stopPip();
+        TvPipCoordinator.instance.clearSession();
+        TvLocalHlsProxy.instance.stopActiveSession();
+      }
+    }
     if (_isIOS) {
-      _iosController.stopPip();
       _iosController.dispose();
-      TvLocalHlsProxy.instance.stopActiveSession();
     }
     _stallTimer?.cancel();
     _bufferingSub?.cancel();
@@ -537,11 +614,11 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
 
   @override
   Widget build(BuildContext context) {
-    final railWidth = MediaQuery.sizeOf(context).width < 520 ? 112.0 : 146.0;
+    final railWidth = MediaQuery.sizeOf(context).width < 520 ? 116.0 : 148.0;
     final isFavorite = _tvPrefs.isChannelFavorite(_current.id);
 
     return PopScope(
-      canPop: !_pipMode,
+      canPop: !_pipMode || _keepingPipAlive,
       child: Scaffold(
         backgroundColor: Colors.black,
         body: SafeArea(
@@ -625,8 +702,8 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
                                   final active = variant.id == _current.id;
                                   final label = _qualityLabel(variant.name);
                                   return Padding(
-                                    padding:
-                                        const EdgeInsets.symmetric(horizontal: 4),
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 4),
                                     child: ChoiceChip(
                                       label: Text(
                                         label,
@@ -739,6 +816,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
           if (_isIOS && _useIosNativeVlcPlayer && _iosLocalProxyUrl != null)
             TvIosNativeVideo(
               url: _iosLocalProxyUrl!,
+              reattach: _iosReattachMode,
               controller: _iosController,
             )
           else if (_videoController != null)
@@ -838,7 +916,8 @@ class _TopOverlay extends StatelessWidget {
         ),
         child: Row(
           children: [
-            _RoundButton(icon: Icons.arrow_back_ios_new_rounded, onTap: onBack),
+            _RoundButton(
+                icon: Icons.arrow_back_ios_new_rounded, onTap: onBack),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -866,7 +945,8 @@ class _TopOverlay extends StatelessWidget {
               ),
             ),
             _RoundButton(
-              icon: isFavorite ? Icons.star_rounded : Icons.star_outline_rounded,
+              icon:
+                  isFavorite ? Icons.star_rounded : Icons.star_outline_rounded,
               iconColor: isFavorite ? const Color(0xFFFBBF24) : Colors.white,
               onTap: onFavoriteToggle,
             ),
@@ -964,7 +1044,10 @@ class _PlaybackButton extends StatelessWidget {
   }
 }
 
-class _ChannelRail extends StatelessWidget {
+/// Auto-centering channel rail: opens directly centered on the currently
+/// playing channel (with channels above and below it) using a fixed itemExtent
+/// for O(1) instant jump without scrolling jitter.
+class _ChannelRail extends StatefulWidget {
   const _ChannelRail({
     required this.channels,
     required this.selected,
@@ -988,6 +1071,50 @@ class _ChannelRail extends StatelessWidget {
   final bool lowEndMode;
 
   @override
+  State<_ChannelRail> createState() => _ChannelRailState();
+}
+
+class _ChannelRailState extends State<_ChannelRail> {
+  static const double _kItemExtent = 104.0;
+  final ScrollController _scrollController = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollToSelectedCentered();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ChannelRail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selected.id != widget.selected.id ||
+        (oldWidget.searching && !widget.searching)) {
+      _scrollToSelectedCentered();
+    }
+  }
+
+  void _scrollToSelectedCentered() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final idx =
+          widget.channels.indexWhere((c) => c.id == widget.selected.id);
+      if (idx < 0) return;
+      final pos = _scrollController.position;
+      final viewport = pos.viewportDimension;
+      final target =
+          (idx * _kItemExtent) - (viewport / 2.0) + (_kItemExtent / 2.0);
+      final clamped = target.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      _scrollController.jumpTo(clamped);
+    });
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Container(
       decoration: BoxDecoration(
@@ -1007,7 +1134,7 @@ class _ChannelRail extends StatelessWidget {
                 children: [
                   Expanded(
                     child: Text(
-                      searching ? 'بحث' : 'القنوات',
+                      widget.searching ? 'بحث' : 'القنوات',
                       maxLines: 1,
                       style: const TextStyle(
                           fontSize: 12, fontWeight: FontWeight.w900),
@@ -1015,32 +1142,34 @@ class _ChannelRail extends StatelessWidget {
                   ),
                   InkWell(
                     borderRadius: BorderRadius.circular(20),
-                    onTap: onSearchToggle,
+                    onTap: widget.onSearchToggle,
                     child: Padding(
                       padding: const EdgeInsets.all(6),
                       child: Icon(
-                          searching ? Icons.close_rounded : Icons.search_rounded,
+                          widget.searching
+                              ? Icons.close_rounded
+                              : Icons.search_rounded,
                           size: 18),
                     ),
                   ),
                 ],
               ),
             ),
-            if (searching)
+            if (widget.searching)
               Padding(
                 padding: const EdgeInsets.fromLTRB(7, 5, 7, 6),
                 child: SizedBox(
                   height: 34,
                   child: TextField(
-                    controller: searchController,
+                    controller: widget.searchController,
                     autofocus: true,
-                    onChanged: onSearch,
+                    onChanged: widget.onSearch,
                     style: const TextStyle(
                         fontSize: 10, fontWeight: FontWeight.w700),
                     decoration: InputDecoration(
                       hintText: 'اسم القناة',
-                      contentPadding:
-                          const EdgeInsets.symmetric(horizontal: 9, vertical: 0),
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 9, vertical: 0),
                       filled: true,
                       fillColor: Colors.white.withOpacity(.06),
                       border: OutlineInputBorder(
@@ -1054,40 +1183,50 @@ class _ChannelRail extends StatelessWidget {
             Divider(height: 1, color: Colors.white.withOpacity(.07)),
             Expanded(
               child: ListView.builder(
+                controller: _scrollController,
+                itemExtent: _kItemExtent,
                 padding: const EdgeInsets.fromLTRB(6, 7, 6, 18),
-                itemCount: channels.length,
+                itemCount: widget.channels.length,
                 itemBuilder: (context, index) {
-                  final item = channels[index];
-                  final active = item.id == selected.id;
-                  final isFav = favoriteIds.contains(item.id);
+                  final item = widget.channels[index];
+                  final active = item.id == widget.selected.id;
+                  final isFav = widget.favoriteIds.contains(item.id);
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 6),
                     child: Material(
                       color: active
-                          ? AppColors.redBright.withOpacity(.16)
+                          ? AppColors.redBright.withOpacity(.22)
                           : Colors.white.withOpacity(.025),
-                      borderRadius: BorderRadius.circular(13),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(13),
+                        side: active
+                            ? const BorderSide(
+                                color: AppColors.redBright,
+                                width: 1.5,
+                              )
+                            : BorderSide.none,
+                      ),
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
-                        onTap: () => onSelect(item),
+                        onTap: () => widget.onSelect(item),
                         child: Stack(
                           children: [
                             Padding(
                               padding: const EdgeInsets.all(5),
                               child: Column(
                                 children: [
-                                  AspectRatio(
-                                    aspectRatio: 16 / 9,
+                                  Expanded(
                                     child: Container(
+                                      width: double.infinity,
                                       padding: const EdgeInsets.all(3),
                                       decoration: BoxDecoration(
                                         color: Colors.black.withOpacity(.32),
                                         borderRadius: BorderRadius.circular(9),
                                       ),
-                                      child: lowEndMode
+                                      child: widget.lowEndMode
                                           ? Icon(
                                               Icons.live_tv_rounded,
-                                              size: 24,
+                                              size: 22,
                                               color: active
                                                   ? AppColors.redBright
                                                   : Colors.white54,
@@ -1095,13 +1234,13 @@ class _ChannelRail extends StatelessWidget {
                                           : CinematyNetworkImage(
                                               url: item.icon,
                                               fit: BoxFit.contain,
-                                              memCacheWidth: 220,
+                                              memCacheWidth: 200,
                                               borderRadius:
                                                   BorderRadius.circular(8),
                                             ),
                                     ),
                                   ),
-                                  const SizedBox(height: 5),
+                                  const SizedBox(height: 4),
                                   Text(
                                     item.name,
                                     maxLines: 2,
@@ -1109,7 +1248,7 @@ class _ChannelRail extends StatelessWidget {
                                     textAlign: TextAlign.center,
                                     style: TextStyle(
                                       fontSize: 8.5,
-                                      height: 1.2,
+                                      height: 1.15,
                                       fontWeight: active
                                           ? FontWeight.w900
                                           : FontWeight.w700,

@@ -5,9 +5,12 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
+import 'tv_hevc_fmp4_muxer.dart';
+
 /// Local loopback HTTP server (127.0.0.1) that bridges Xtream IPTV streams
-/// (.m3u8 with redirects/custom User-Agent OR raw continuous .ts streams)
-/// into clean Apple-compliant HLS playlists for native iOS AVPlayer + PiP.
+/// (.m3u8 with redirects/custom User-Agent OR raw continuous .ts streams,
+/// including HEVC/H.265 4K streams transmuxed on-the-fly into Apple-compliant
+/// fMP4 `init.mp4` + `.m4s`) into clean HLS playlists for native iOS AVPlayer + PiP.
 class TvLocalHlsProxy {
   TvLocalHlsProxy._();
 
@@ -22,7 +25,7 @@ class TvLocalHlsProxy {
   String? _hlsMasterUrl;
   Map<String, String> _activeHeaders = const {};
 
-  // Active live MPEG-TS -> HLS segmenter session
+  // Active live MPEG-TS -> HLS (TS or fMP4 for HEVC) session
   _TsLiveSession? _tsSession;
 
   Future<void> _ensureStarted() async {
@@ -37,8 +40,7 @@ class TvLocalHlsProxy {
     );
   }
 
-  /// Stops any currently active upstream TS stream (e.g. when leaving player
-  /// or switching to MPV).
+  /// Stops any currently active upstream TS stream.
   void stopActiveSession() {
     _tsSession?.dispose();
     _tsSession = null;
@@ -46,16 +48,29 @@ class TvLocalHlsProxy {
     _hlsMasterUrl = null;
   }
 
+  /// Returns true if a channel name hints at HEVC / H.265 / 4K streams, which
+  /// Apple AVPlayer rejects inside MPEG-TS and requires packaged as fMP4.
+  static bool isLikelyHevcChannelName(String name) {
+    final upper = name.toUpperCase();
+    return upper.contains('4K') ||
+        upper.contains('UHD') ||
+        upper.contains('HEVC') ||
+        upper.contains('H265') ||
+        upper.contains('H.265') ||
+        upper.contains('(G)');
+  }
+
   /// Prepares a local `http://127.0.0.1:<port>/...m3u8` URL for AVPlayer.
-  /// 1) Probes `hlsUrl` first with custom headers & redirect preservation.
-  ///    If upstream returns a valid `#EXTM3U` playlist, proxies it directly
-  ///    (starts in <1s).
-  /// 2) Otherwise starts a live MPEG-TS -> HLS segmenter on `primaryTsUrl`
-  ///    so raw `.ts` IPTV channels play natively on AVPlayer with full iOS PiP.
+  ///
+  /// When [preferTransmuxTs] is true (e.g. for 4K/HEVC channels or after an
+  /// audio-only retry), bypasses raw `.m3u8` passthrough and feeds `primaryTsUrl`
+  /// into `_TsLiveSession`, which detects HEVC (`stream_type == 0x24`) and
+  /// transmuxes it live into Apple-compliant fMP4 (`init.mp4` + `.m4s`).
   Future<String> prepareStream({
     required String primaryTsUrl,
     required String hlsUrl,
     Map<String, String> headers = const {},
+    bool preferTransmuxTs = false,
   }) async {
     await _ensureStarted();
     stopActiveSession();
@@ -64,8 +79,8 @@ class TvLocalHlsProxy {
     _activeHeaders = Map<String, String>.from(headers);
     final port = _port!;
 
-    // 1. Probe upstream HLS (.m3u8) first
-    if (hlsUrl.trim().isNotEmpty) {
+    // 1. Probe upstream HLS (.m3u8) first unless TS->fMP4 transmux is preferred
+    if (!preferTransmuxTs && hlsUrl.trim().isNotEmpty) {
       final probe = await _fetchTextFollowingRedirects(
         hlsUrl,
         headers: _activeHeaders,
@@ -78,7 +93,7 @@ class TvLocalHlsProxy {
       }
     }
 
-    // 2. Fallback to live MPEG-TS -> HLS segmenter on primary .ts URL
+    // 2. Live MPEG-TS -> HLS segmenter (auto-switches to fMP4 on HEVC PMT 0x24)
     final tsUrl = primaryTsUrl.trim().isNotEmpty ? primaryTsUrl : hlsUrl;
     final session = _TsLiveSession(
       id: sid,
@@ -88,8 +103,7 @@ class TvLocalHlsProxy {
     _tsSession = session;
     session.start();
 
-    // Wait briefly for first segment so AVPlayer doesn't hit an empty playlist.
-    await session.waitForFirstSegment(timeout: const Duration(seconds: 6));
+    await session.waitForFirstSegment(timeout: const Duration(seconds: 7));
     return 'http://127.0.0.1:$port/ts/$sid/index.m3u8';
   }
 
@@ -196,7 +210,7 @@ class TvLocalHlsProxy {
 
     if (file == 'index.m3u8') {
       if (!session.hasSegments) {
-        await session.waitForFirstSegment(timeout: const Duration(seconds: 4));
+        await session.waitForFirstSegment(timeout: const Duration(seconds: 5));
       }
       final playlist = session.buildPlaylist();
       if (playlist == null) {
@@ -217,8 +231,25 @@ class TvLocalHlsProxy {
       return;
     }
 
-    if (file.startsWith('seg_') && file.endsWith('.ts')) {
-      final idStr = file.substring(4, file.length - 3);
+    if (file == 'init.mp4') {
+      final initBytes = session.initSegment;
+      if (initBytes == null) {
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+        return;
+      }
+      req.response.statusCode = HttpStatus.ok;
+      req.response.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+      req.response.headers.contentLength = initBytes.length;
+      req.response.add(initBytes);
+      await req.response.close();
+      return;
+    }
+
+    if (file.startsWith('seg_') &&
+        (file.endsWith('.ts') || file.endsWith('.m4s'))) {
+      final isM4s = file.endsWith('.m4s');
+      final idStr = file.substring(4, file.length - (isM4s ? 4 : 3));
       final seq = int.tryParse(idStr);
       final seg = seq == null ? null : session.getSegment(seq);
       if (seg == null) {
@@ -227,7 +258,10 @@ class TvLocalHlsProxy {
         return;
       }
       req.response.statusCode = HttpStatus.ok;
-      req.response.headers.set(HttpHeaders.contentTypeHeader, 'video/mp2t');
+      req.response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        isM4s ? 'video/iso.segment' : 'video/mp2t',
+      );
       req.response.headers.contentLength = seg.bytes.length;
       req.response.add(seg.bytes);
       await req.response.close();
@@ -321,8 +355,6 @@ class TvLocalHlsProxy {
           await res.drain<void>();
           return null;
         }
-        // Read up to 512 KB for playlist text (guards against accidentally
-        // reading an infinite raw .ts stream if server ignores .m3u8).
         final builder = BytesBuilder(copy: false);
         await for (final chunk in res.timeout(timeout)) {
           builder.add(chunk);
@@ -356,7 +388,8 @@ class TvLocalHlsProxy {
             .timeout(const Duration(seconds: 8));
         req.followRedirects = false;
         headers.forEach((k, v) => req.headers.set(k, v));
-        final candidate = await req.close().timeout(const Duration(seconds: 10));
+        final candidate =
+            await req.close().timeout(const Duration(seconds: 10));
         if (candidate.statusCode >= 300 && candidate.statusCode < 400) {
           final loc = candidate.headers.value(HttpHeaders.locationHeader);
           await candidate.drain<void>();
@@ -380,7 +413,11 @@ class TvLocalHlsProxy {
           ? 'application/octet-stream'
           : lower.endsWith('.aac')
               ? 'audio/aac'
-              : 'video/mp2t';
+              : lower.endsWith('.m4s')
+                  ? 'video/iso.segment'
+                  : lower.endsWith('.mp4')
+                      ? 'video/mp4'
+                      : 'video/mp2t';
       localReq.response.headers.set(HttpHeaders.contentTypeHeader, ct);
       if (res.contentLength > 0) {
         localReq.response.headers.contentLength = res.contentLength;
@@ -404,20 +441,25 @@ class _TextFetchResult {
   final String body;
 }
 
-class _TsSegment {
-  const _TsSegment({
+class _LiveSegment {
+  const _LiveSegment({
     required this.sequence,
     required this.durationSec,
     required this.bytes,
+    required this.isFmp4,
   });
   final int sequence;
   final double durationSec;
   final Uint8List bytes;
+  final bool isFmp4;
 }
 
-/// Continuously reads a live MPEG-TS HTTP stream, aligns to 188-byte TS packets,
-/// captures PAT/PMT tables, slices clean keyframe-aligned rolling segments in RAM,
-/// and serves them as a standard Apple HLS live sliding window.
+/// Continuously reads a live MPEG-TS HTTP stream:
+/// - For H.264 streams: slices clean keyframe-aligned `.ts` HLS segments.
+/// - For HEVC (H.265, PMT stream_type 0x24) streams (such as 4K / HEVC channels):
+///   demuxes PES packets and transmuxes them live into Apple-compliant fMP4
+///   (`init.mp4` + `.m4s` with `#EXT-X-VERSION:7`) so AVPlayer renders full
+///   4K/HEVC video + audio natively with PiP!
 class _TsLiveSession {
   _TsLiveSession({
     required this.id,
@@ -438,18 +480,35 @@ class _TsLiveSession {
   HttpClient? _client;
   bool _disposed = false;
   int _nextSequence = 1;
-  final List<_TsSegment> _segments = <_TsSegment>[];
+  final List<_LiveSegment> _segments = <_LiveSegment>[];
   final Completer<void> _firstSegmentReady = Completer<void>();
 
   Uint8List? _patPacket;
   Uint8List? _pmtPacket;
   int _pmtPid = -1;
 
+  // Codec detection from PMT
+  bool _pmtParsed = false;
+  bool _isHevc = false;
+  int _hevcVideoPid = -1;
+  int _aacAudioPid = -1;
+
+  // Standard TS segmenter state
   final List<int> _pendingRemainder = <int>[];
   final BytesBuilder _currentSegment = BytesBuilder(copy: false);
   DateTime _segmentStart = DateTime.now();
 
+  // HEVC -> fMP4 demuxer & muxer state
+  final TvHevcFmp4Muxer _hevcMuxer = TvHevcFmp4Muxer();
+  final BytesBuilder _videoPesBuffer = BytesBuilder(copy: false);
+  final BytesBuilder _audioPesBuffer = BytesBuilder(copy: false);
+  final List<HevcSample> _fmp4VideoSamples = <HevcSample>[];
+  final List<AacSample> _fmp4AudioSamples = <AacSample>[];
+  int _lastVideoPts90k = 0;
+  int _lastAudioPts90k = 0;
+
   bool get hasSegments => _segments.isNotEmpty;
+  Uint8List? get initSegment => _isHevc ? _hevcMuxer.initSegment : null;
 
   void start() {
     unawaited(_pumpLoop());
@@ -462,7 +521,7 @@ class _TsLiveSession {
     } catch (_) {}
   }
 
-  _TsSegment? getSegment(int seq) {
+  _LiveSegment? getSegment(int seq) {
     for (final s in _segments) {
       if (s.sequence == seq) return s;
     }
@@ -471,22 +530,30 @@ class _TsLiveSession {
 
   String? buildPlaylist() {
     if (_segments.isEmpty) return null;
-    final window = _segments.length > 4
-        ? _segments.sublist(_segments.length - 4)
-        : List<_TsSegment>.from(_segments);
+    final useFmp4 = _isHevc && _hevcMuxer.initSegment != null;
+    final matching = _segments.where((s) => s.isFmp4 == useFmp4).toList();
+    if (matching.isEmpty) return null;
+
+    final window = matching.length > 4
+        ? matching.sublist(matching.length - 4)
+        : matching;
     var maxDur = 3;
     for (final s in window) {
       final d = s.durationSec.ceil();
       if (d > maxDur) maxDur = d;
     }
+
     final buf = StringBuffer()
       ..writeln('#EXTM3U')
-      ..writeln('#EXT-X-VERSION:3')
+      ..writeln('#EXT-X-VERSION:${useFmp4 ? 7 : 3}')
       ..writeln('#EXT-X-TARGETDURATION:$maxDur')
       ..writeln('#EXT-X-MEDIA-SEQUENCE:${window.first.sequence}');
+    if (useFmp4) {
+      buf.writeln('#EXT-X-MAP:URI="init.mp4"');
+    }
     for (final s in window) {
       buf.writeln('#EXTINF:${s.durationSec.toStringAsFixed(3)},');
-      buf.writeln('seg_${s.sequence}.ts');
+      buf.writeln('seg_${s.sequence}.${useFmp4 ? 'm4s' : 'ts'}');
     }
     return buf.toString();
   }
@@ -572,7 +639,6 @@ class _TsLiveSession {
 
     while (offset + _packetSize <= len) {
       if (data[offset] != 0x47) {
-        // Resync to 0x47 MPEG-TS sync byte
         var found = -1;
         for (var i = offset + 1; i + _packetSize <= len; i++) {
           if (data[i] == 0x47 &&
@@ -593,34 +659,49 @@ class _TsLiveSession {
       final pusi = (data[offset + 1] & 0x40) != 0;
       final afc = (data[offset + 3] >> 4) & 0x03;
 
-      var isRandomAccess = false;
-      if ((afc == 2 || afc == 3) && data[offset + 4] > 0) {
-        // Random Access Indicator bit (0x40) in adaptation field flags
-        isRandomAccess = (data[offset + 5] & 0x40) != 0;
-      }
-      if (!isRandomAccess && pusi && pid != 0x0000 && pid != _pmtPid && (afc == 1 || afc == 3)) {
-        isRandomAccess = _hasVideoKeyframeStart(data, offset, afc);
-      }
-
       // Capture PAT (PID 0) and derive PMT PID
       if (pid == 0x0000) {
-        _patPacket = Uint8List.fromList(data.sublist(offset, offset + _packetSize));
+        _patPacket =
+            Uint8List.fromList(data.sublist(offset, offset + _packetSize));
         _extractPmtPid(data, offset, pusi, afc);
       } else if (_pmtPid > 0 && pid == _pmtPid) {
-        _pmtPacket = Uint8List.fromList(data.sublist(offset, offset + _packetSize));
+        _pmtPacket =
+            Uint8List.fromList(data.sublist(offset, offset + _packetSize));
+        if (!_pmtParsed) {
+          _parsePmtStreams(data, offset, pusi, afc);
+        }
+      }
+
+      if (_isHevc) {
+        _ingestHevcTsPacket(data, offset, pid, pusi, afc);
+        offset += _packetSize;
+        continue;
+      }
+
+      var isRandomAccess = false;
+      if ((afc == 2 || afc == 3) && data[offset + 4] > 0) {
+        isRandomAccess = (data[offset + 5] & 0x40) != 0;
+      }
+      if (!isRandomAccess &&
+          pusi &&
+          pid != 0x0000 &&
+          pid != _pmtPid &&
+          (afc == 1 || afc == 3)) {
+        isRandomAccess = _hasVideoKeyframeStart(data, offset, afc);
       }
 
       final elapsedMs = DateTime.now().difference(_segmentStart).inMilliseconds;
       final segBytes = _currentSegment.length;
-      final hasTables = _patPacket != null && (_pmtPacket != null || _pmtPid <= 0);
-      final shouldCut = (hasTables &&
-              segBytes > 64 * 1024 &&
-              ((elapsedMs >= _minSegmentMs && isRandomAccess) ||
-                  elapsedMs >= _maxSegmentMs ||
-                  segBytes >= _maxSegmentBytes));
+      final hasTables =
+          _patPacket != null && (_pmtPacket != null || _pmtPid <= 0);
+      final shouldCut = hasTables &&
+          segBytes > 64 * 1024 &&
+          ((elapsedMs >= _minSegmentMs && isRandomAccess) ||
+              elapsedMs >= _maxSegmentMs ||
+              segBytes >= _maxSegmentBytes);
 
       if (shouldCut) {
-        _flushSegment(elapsedMs);
+        _flushTsSegment(elapsedMs);
       }
 
       if (_currentSegment.isEmpty) {
@@ -632,13 +713,216 @@ class _TsLiveSession {
         }
       }
 
-      _currentSegment.add(Uint8List.sublistView(data, offset, offset + _packetSize));
+      _currentSegment
+          .add(Uint8List.sublistView(data, offset, offset + _packetSize));
       offset += _packetSize;
     }
 
     if (offset < len) {
       _pendingRemainder.addAll(Uint8List.sublistView(data, offset, len));
     }
+  }
+
+  /// Parses PMT elementary stream table to detect HEVC (0x24) and AAC (0x0F).
+  void _parsePmtStreams(Uint8List data, int offset, bool pusi, int afc) {
+    if (!pusi || (afc != 1 && afc != 3)) return;
+    var pos = offset + 4;
+    if (afc == 3) {
+      pos += 1 + data[offset + 4];
+    }
+    final end = offset + _packetSize;
+    if (pos >= end) return;
+    pos += 1 + data[pos]; // pointer field
+    if (pos + 12 > end) return;
+    if (data[pos] != 0x02) return; // table_id 0x02 = PMT
+
+    final sectionLength = ((data[pos + 1] & 0x0F) << 8) | data[pos + 2];
+    final programInfoLen = ((data[pos + 10] & 0x0F) << 8) | data[pos + 11];
+    final sectionEnd = (pos + 3 + sectionLength - 4).clamp(pos + 12, end);
+
+    var p = pos + 12 + programInfoLen;
+    while (p + 5 <= sectionEnd) {
+      final streamType = data[p];
+      final esPid = ((data[p + 1] & 0x1F) << 8) | data[p + 2];
+      final esInfoLen = ((data[p + 3] & 0x0F) << 8) | data[p + 4];
+
+      if (streamType == 0x24) {
+        // ITU-T Rec. H.265 / HEVC
+        _isHevc = true;
+        _hevcVideoPid = esPid;
+      } else if (streamType == 0x0F && _aacAudioPid < 0) {
+        // ISO/IEC 13818-7 ADTS AAC
+        _aacAudioPid = esPid;
+      }
+      p += 5 + esInfoLen;
+    }
+
+    _pmtParsed = true;
+    if (_isHevc) {
+      // Clear any partial raw TS buffer collected before PMT arrived
+      _currentSegment.clear();
+      _segments.clear();
+      _segmentStart = DateTime.now();
+    }
+  }
+
+  /// Demuxes HEVC video & AAC audio PES packets from MPEG-TS and muxes fMP4.
+  void _ingestHevcTsPacket(
+    Uint8List data,
+    int offset,
+    int pid,
+    bool pusi,
+    int afc,
+  ) {
+    if (pid != _hevcVideoPid && pid != _aacAudioPid) return;
+    if (afc != 1 && afc != 3) return;
+
+    var payloadStart = offset + 4;
+    if (afc == 3) {
+      payloadStart += 1 + data[offset + 4];
+    }
+    final end = offset + _packetSize;
+    if (payloadStart >= end) return;
+
+    final payloadSlice = Uint8List.sublistView(data, payloadStart, end);
+
+    if (pid == _hevcVideoPid) {
+      if (pusi && _videoPesBuffer.isNotEmpty) {
+        _flushVideoPes();
+      }
+      _videoPesBuffer.add(payloadSlice);
+    } else if (pid == _aacAudioPid) {
+      if (pusi && _audioPesBuffer.isNotEmpty) {
+        _flushAudioPes();
+      }
+      _audioPesBuffer.add(payloadSlice);
+    }
+  }
+
+  void _flushVideoPes() {
+    final pes = _videoPesBuffer.takeBytes();
+    final parsed = _parsePesPacket(pes, fallbackPts90k: _lastVideoPts90k + 3600);
+    if (parsed == null) return;
+    _lastVideoPts90k = parsed.pts90k;
+
+    final sample = _hevcMuxer.processVideoAccessUnit(
+      parsed.payload,
+      parsed.pts90k,
+      parsed.dts90k,
+    );
+    if (sample == null) return;
+
+    final elapsedMs = DateTime.now().difference(_segmentStart).inMilliseconds;
+    final shouldCut = _hevcMuxer.isReady &&
+        _fmp4VideoSamples.isNotEmpty &&
+        ((sample.isKeyframe && elapsedMs >= _minSegmentMs) ||
+            elapsedMs >= _maxSegmentMs);
+
+    if (shouldCut) {
+      _flushFmp4Segment(elapsedMs);
+    }
+
+    // Ensure the very first sample of a brand-new stream starts on a keyframe
+    // once VPS/SPS/PPS are ready so AVPlayer decodes frame 0 cleanly.
+    if (_segments.isEmpty && _fmp4VideoSamples.isEmpty && !sample.isKeyframe) {
+      return;
+    }
+
+    _fmp4VideoSamples.add(sample);
+  }
+
+  void _flushAudioPes() {
+    final pes = _audioPesBuffer.takeBytes();
+    final parsed = _parsePesPacket(pes, fallbackPts90k: _lastAudioPts90k + 1920);
+    if (parsed == null) return;
+    _lastAudioPts90k = parsed.pts90k;
+
+    final samples = _hevcMuxer.processAudioPayload(
+      parsed.payload,
+      parsed.pts90k,
+    );
+    if (samples.isNotEmpty && _fmp4VideoSamples.isNotEmpty) {
+      _fmp4AudioSamples.addAll(samples);
+    }
+  }
+
+  void _flushFmp4Segment(int elapsedMs) {
+    if (!_hevcMuxer.isReady || _fmp4VideoSamples.isEmpty) return;
+
+    final videoList = List<HevcSample>.from(_fmp4VideoSamples);
+    final audioList = List<AacSample>.from(_fmp4AudioSamples);
+    _fmp4VideoSamples.clear();
+    _fmp4AudioSamples.clear();
+
+    final seq = _nextSequence++;
+    final bytes = _hevcMuxer.buildMediaSegment(
+      sequenceNumber: seq,
+      videoSamples: videoList,
+      audioSamples: audioList,
+    );
+
+    double dur = elapsedMs / 1000.0;
+    if (videoList.length >= 2) {
+      final span90k = videoList.last.dts90k - videoList.first.dts90k;
+      if (span90k > 9000 && span90k < 90000 * 10) {
+        dur = span90k / 90000.0;
+      }
+    }
+    dur = dur.clamp(1.0, 4.5);
+
+    _segments.add(
+      _LiveSegment(
+        sequence: seq,
+        durationSec: dur,
+        bytes: bytes,
+        isFmp4: true,
+      ),
+    );
+    while (_segments.length > _maxWindowSegments) {
+      _segments.removeAt(0);
+    }
+    _segmentStart = DateTime.now();
+    if (!_firstSegmentReady.isCompleted) {
+      _firstSegmentReady.complete();
+    }
+  }
+
+  static _ParsedPes? _parsePesPacket(
+    Uint8List pes, {
+    required int fallbackPts90k,
+  }) {
+    if (pes.length < 9) return null;
+    if (pes[0] != 0x00 || pes[1] != 0x00 || pes[2] != 0x01) return null;
+    final ptsDtsFlags = (pes[7] >> 6) & 0x03;
+    final headerDataLen = pes[8];
+    final payloadOffset = 9 + headerDataLen;
+    if (payloadOffset >= pes.length) return null;
+
+    var pts = fallbackPts90k;
+    var dts = fallbackPts90k;
+
+    if (ptsDtsFlags == 2 && pes.length >= 14) {
+      pts = _readPts33(pes, 9);
+      dts = pts;
+    } else if (ptsDtsFlags == 3 && pes.length >= 19) {
+      pts = _readPts33(pes, 9);
+      dts = _readPts33(pes, 14);
+    }
+
+    return _ParsedPes(
+      payload: Uint8List.sublistView(pes, payloadOffset),
+      pts90k: pts,
+      dts90k: dts,
+    );
+  }
+
+  static int _readPts33(Uint8List b, int o) {
+    final p0 = (b[o] & 0x0E) << 29;
+    final p1 = b[o + 1] << 22;
+    final p2 = (b[o + 2] & 0xFE) << 14;
+    final p3 = b[o + 3] << 7;
+    final p4 = (b[o + 4] >> 1) & 0x7F;
+    return p0 | p1 | p2 | p3 | p4;
   }
 
   bool _hasVideoKeyframeStart(Uint8List data, int offset, int afc) {
@@ -648,7 +932,6 @@ class _TsLiveSession {
     }
     final end = offset + _packetSize;
     if (pos + 9 >= end) return false;
-    // Check PES start code 00 00 01 and video stream ID (0xE0..0xEF)
     if (data[pos] != 0x00 || data[pos + 1] != 0x00 || data[pos + 2] != 0x01) {
       return false;
     }
@@ -661,14 +944,15 @@ class _TsLiveSession {
         int nalPos = -1;
         if (data[p + 2] == 0x01) {
           nalPos = p + 3;
-        } else if (p + 4 < end && data[p + 2] == 0x00 && data[p + 3] == 0x01) {
+        } else if (p + 4 < end &&
+            data[p + 2] == 0x00 &&
+            data[p + 3] == 0x01) {
           nalPos = p + 4;
         }
         if (nalPos > 0 && nalPos < end) {
           final b = data[nalPos];
           final h264Type = b & 0x1F;
           final hevcType = (b >> 1) & 0x3F;
-          // H.264 IDR (5) or SPS (7), or HEVC IDR (19, 20) / CRA (21) / VPS (32) / SPS (33)
           if (h264Type == 5 ||
               h264Type == 7 ||
               hevcType == 19 ||
@@ -694,15 +978,14 @@ class _TsLiveSession {
       pos += 1 + data[offset + 4];
     }
     if (pos >= offset + _packetSize) return;
-    // Pointer field
     pos += 1 + data[pos];
-    // PAT header is 8 bytes; program loop starts at pos + 8
     final progStart = pos + 8;
     if (progStart + 4 > offset + _packetSize) return;
     final tableId = data[pos];
     if (tableId != 0x00) return;
     final sectionLength = ((data[pos + 1] & 0x0F) << 8) | data[pos + 2];
-    final loopEnd = (pos + 3 + sectionLength - 4).clamp(progStart, offset + _packetSize);
+    final loopEnd =
+        (pos + 3 + sectionLength - 4).clamp(progStart, offset + _packetSize);
     for (var p = progStart; p + 4 <= loopEnd; p += 4) {
       final progNum = (data[p] << 8) | data[p + 1];
       if (progNum != 0) {
@@ -712,15 +995,16 @@ class _TsLiveSession {
     }
   }
 
-  void _flushSegment(int elapsedMs) {
+  void _flushTsSegment(int elapsedMs) {
     final bytes = _currentSegment.takeBytes();
     if (bytes.length < _packetSize * 8) return;
     final dur = (elapsedMs / 1000.0).clamp(1.2, 4.0);
     _segments.add(
-      _TsSegment(
+      _LiveSegment(
         sequence: _nextSequence++,
         durationSec: dur,
         bytes: bytes,
+        isFmp4: false,
       ),
     );
     while (_segments.length > _maxWindowSegments) {
@@ -737,8 +1021,23 @@ class _TsLiveSession {
     _client?.close(force: true);
     _client = null;
     _segments.clear();
+    _videoPesBuffer.clear();
+    _audioPesBuffer.clear();
+    _fmp4VideoSamples.clear();
+    _fmp4AudioSamples.clear();
     if (!_firstSegmentReady.isCompleted) {
       _firstSegmentReady.complete();
     }
   }
+}
+
+class _ParsedPes {
+  const _ParsedPes({
+    required this.payload,
+    required this.pts90k,
+    required this.dts90k,
+  });
+  final Uint8List payload;
+  final int pts90k;
+  final int dts90k;
 }

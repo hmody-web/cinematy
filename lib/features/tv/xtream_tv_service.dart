@@ -9,6 +9,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'tv_models.dart';
 
+dynamic _decodeJsonInIsolate(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return const <dynamic>[];
+  try {
+    return jsonDecode(trimmed);
+  } catch (_) {
+    return const <dynamic>[];
+  }
+}
+
 class TvSourceConfig {
   const TvSourceConfig({
     required this.server,
@@ -157,7 +167,10 @@ class XtreamTvService {
     final file = await _cacheFile('categories');
     if (file == null || !await file.exists()) return const <TvCategory>[];
     try {
-      final raw = jsonDecode(await file.readAsString());
+      final content = await file.readAsString();
+      final raw = kIsWeb
+          ? _decodeJsonInIsolate(content)
+          : await compute(_decodeJsonInIsolate, content);
       final list = _parseCategories(raw);
       if (list.isNotEmpty) {
         _memoryCategories[config.cacheNamespace] = list;
@@ -176,7 +189,10 @@ class XtreamTvService {
       final file = await _cacheFile('channels_all');
       if (file != null && await file.exists()) {
         try {
-          final raw = jsonDecode(await file.readAsString());
+          final content = await file.readAsString();
+          final raw = kIsWeb
+              ? _decodeJsonInIsolate(content)
+              : await compute(_decodeJsonInIsolate, content);
           all = _parseChannels(raw);
           if (all.isNotEmpty) {
             _memoryChannels[key] = all;
@@ -218,8 +234,12 @@ class XtreamTvService {
     final file = await _cacheFile(kind);
     if (file == null) return;
     try {
-      final decoded = _decodeBody(data);
-      await file.writeAsString(jsonEncode(decoded), flush: false);
+      if (data is String && data.trim().isNotEmpty) {
+        await file.writeAsString(data, flush: false);
+      } else {
+        final decoded = _decodeBody(data);
+        await file.writeAsString(jsonEncode(decoded), flush: false);
+      }
     } catch (_) {}
   }
 
@@ -244,7 +264,10 @@ class XtreamTvService {
         _endpoint,
         queryParameters: _query('get_live_categories'),
       );
-      final categories = _parseCategories(response.data);
+      final decoded = response.data is String && !kIsWeb
+          ? await compute(_decodeJsonInIsolate, response.data as String)
+          : response.data;
+      final categories = _parseCategories(decoded);
       if (categories.isNotEmpty) {
         _memoryCategories[cacheKey] = categories;
         unawaited(_saveCache('categories', response.data));
@@ -297,7 +320,10 @@ class XtreamTvService {
           isAll ? null : {'category_id': categoryId},
         ),
       );
-      final channels = _parseChannels(response.data);
+      final decoded = response.data is String && !kIsWeb
+          ? await compute(_decodeJsonInIsolate, response.data as String)
+          : response.data;
+      final channels = _parseChannels(decoded);
       if (isAll && channels.isNotEmpty) {
         _memoryChannels[memKey] = channels;
         unawaited(_saveCache('channels_all', response.data));

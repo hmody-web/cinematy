@@ -279,15 +279,8 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     if (state == AppLifecycleState.resumed && !_pipMode) {
       _enterTrueFullscreen();
     }
-
-    if (_isIOS &&
-        _useIosNativeVlcPlayer &&
-        (state == AppLifecycleState.inactive ||
-            state == AppLifecycleState.paused) &&
-        _playing &&
-        !_userPaused) {
-      _iosController.startPip();
-    }
+    // On iOS, native VLCKit 4 sets canStartPictureInPictureAutomaticallyFromInline
+    // so iOS enters PiP automatically without a conflicting manual startPip() call.
   }
 
   Future<void> _openCurrent({int candidateIndex = 0}) async {

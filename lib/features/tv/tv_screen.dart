@@ -59,6 +59,13 @@ class _TvScreenState extends ConsumerState<TvScreen>
   String _query = '';
   int _requestSerial = 0;
   bool _editMode = false;
+  int _prefsVersion = 0;
+  List<TvGridEntry>? _cachedGridEntries;
+  List<TvChannel>? _cachedChannelsRef;
+  List<TvCategory>? _cachedCategoriesRef;
+  String? _cachedQuery;
+  String? _cachedSelectedCategory;
+  int _cachedPrefsVersion = -1;
 
   List<SportsMatchHeroData> _heroes = const [];
   final Set<String> _heroEnriching = <String>{};
@@ -94,6 +101,8 @@ class _TvScreenState extends ConsumerState<TvScreen>
   }
 
   void _onTvPrefsChanged() {
+    _prefsVersion++;
+    _cachedGridEntries = null;
     if (mounted) setState(() {});
   }
 
@@ -551,37 +560,52 @@ class _TvScreenState extends ConsumerState<TvScreen>
   }
 
   List<TvGridEntry> get _gridEntries {
-    // When searching by text, return matching channels directly sorted with
-    // favorites first -> beIN 1..last -> rest.
+    if (_cachedGridEntries != null &&
+        identical(_cachedChannelsRef, _channels) &&
+        identical(_cachedCategoriesRef, _categories) &&
+        _cachedQuery == _query &&
+        _cachedSelectedCategory == _selectedCategory &&
+        _cachedPrefsVersion == _prefsVersion) {
+      return _cachedGridEntries!;
+    }
+
+    late final List<TvGridEntry> result;
     if (_query.isNotEmpty) {
       final matched = _channels
           .where((e) => e.name.toLowerCase().contains(_query))
           .toList(growable: false);
-      return TvSmartOrganizer.buildHomeEntries(
+      result = TvSmartOrganizer.buildHomeEntries(
         channels: matched,
         categories: _categories,
         prefs: _tvPrefs,
         groupIntoFolders: false,
       );
+    } else {
+      final entries = TvSmartOrganizer.buildHomeEntries(
+        channels: _channels,
+        categories: _categories,
+        prefs: _tvPrefs,
+        groupIntoFolders: true,
+      );
+      if (_selectedCategory == _kFavoritesFilterId) {
+        result = entries.where((entry) {
+          if (entry.isFolder) {
+            return _tvPrefs.isFolderFavorite(entry.folder!.id);
+          }
+          return _tvPrefs.isChannelFavorite(entry.channel!.id);
+        }).toList(growable: false);
+      } else {
+        result = entries;
+      }
     }
 
-    final entries = TvSmartOrganizer.buildHomeEntries(
-      channels: _channels,
-      categories: _categories,
-      prefs: _tvPrefs,
-      groupIntoFolders: true,
-    );
-
-    if (_selectedCategory == _kFavoritesFilterId) {
-      return entries.where((entry) {
-        if (entry.isFolder) {
-          return _tvPrefs.isFolderFavorite(entry.folder!.id);
-        }
-        return _tvPrefs.isChannelFavorite(entry.channel!.id);
-      }).toList(growable: false);
-    }
-
-    return entries;
+    _cachedChannelsRef = _channels;
+    _cachedCategoriesRef = _categories;
+    _cachedQuery = _query;
+    _cachedSelectedCategory = _selectedCategory;
+    _cachedPrefsVersion = _prefsVersion;
+    _cachedGridEntries = result;
+    return result;
   }
 
   Future<void> _handleHomeReorder(
@@ -915,33 +939,7 @@ class _SmartFolderCard extends StatelessWidget {
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(12, 30, 12, 48),
                   child: icons.isNotEmpty
-                      ? GridView.builder(
-                          physics: const NeverScrollableScrollPhysics(),
-                          padding: EdgeInsets.zero,
-                          gridDelegate:
-                              const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 2,
-                            mainAxisSpacing: 6,
-                            crossAxisSpacing: 6,
-                            childAspectRatio: 1.5,
-                          ),
-                          itemCount: icons.length.clamp(1, 4),
-                          itemBuilder: (_, i) => Container(
-                            padding: const EdgeInsets.all(4),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withOpacity(.28),
-                              borderRadius: BorderRadius.circular(9),
-                              border: Border.all(
-                                  color: Colors.white.withOpacity(.06)),
-                            ),
-                            child: CinematyNetworkImage(
-                              url: icons[i],
-                              fit: BoxFit.contain,
-                              memCacheWidth: 160,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                          ),
-                        )
+                      ? _FolderLogoMosaic(icons: icons)
                       : Center(
                           child: Icon(
                             folder.icon,
@@ -1381,6 +1379,69 @@ class _ChannelSkeletonGrid extends StatelessWidget {
         ),
         childCount: 10,
       ),
+    );
+  }
+}
+
+
+class _FolderLogoMosaic extends StatelessWidget {
+  const _FolderLogoMosaic({required this.icons});
+
+  final List<String> icons;
+
+  Widget _tile(String url) => Expanded(
+        child: Container(
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: Colors.black.withOpacity(.28),
+            borderRadius: BorderRadius.circular(9),
+            border: Border.all(color: Colors.white.withOpacity(.06)),
+          ),
+          child: CinematyNetworkImage(
+            url: url,
+            fit: BoxFit.contain,
+            memCacheWidth: 140,
+            borderRadius: BorderRadius.circular(6),
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final count = icons.length.clamp(1, 4);
+    if (count == 1) {
+      return Center(
+        child: SizedBox(
+          width: 72,
+          height: 48,
+          child: Row(children: [_tile(icons[0])]),
+        ),
+      );
+    }
+    return Column(
+      children: [
+        Expanded(
+          child: Row(
+            children: [
+              _tile(icons[0]),
+              const SizedBox(width: 6),
+              _tile(icons[1]),
+            ],
+          ),
+        ),
+        if (count > 2) ...[
+          const SizedBox(height: 6),
+          Expanded(
+            child: Row(
+              children: [
+                _tile(icons[2]),
+                const SizedBox(width: 6),
+                if (count > 3) _tile(icons[3]) else const Spacer(),
+              ],
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

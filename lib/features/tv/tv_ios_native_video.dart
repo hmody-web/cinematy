@@ -16,11 +16,14 @@ class TvIosNativeVideoController {
   final StreamController<bool> _pipCtrl = StreamController<bool>.broadcast();
   final StreamController<String?> _errorCtrl =
       StreamController<String?>.broadcast();
+  final StreamController<void> _audioOnlyFallbackCtrl =
+      StreamController<void>.broadcast();
 
   Stream<bool> get bufferingStream => _bufferingCtrl.stream;
   Stream<bool> get playingStream => _playingCtrl.stream;
   Stream<bool> get pipStream => _pipCtrl.stream;
   Stream<String?> get errorStream => _errorCtrl.stream;
+  Stream<void> get audioOnlyFallbackStream => _audioOnlyFallbackCtrl.stream;
 
   bool get isAttached => _channel != null;
   bool get isPlaying => _playing;
@@ -49,6 +52,9 @@ class TvIosNativeVideoController {
       case 'error':
         final msg = call.arguments?.toString();
         if (!_errorCtrl.isClosed) _errorCtrl.add(msg);
+        break;
+      case 'audioOnlyFallback':
+        if (!_audioOnlyFallbackCtrl.isClosed) _audioOnlyFallbackCtrl.add(null);
         break;
     }
     return null;
@@ -93,6 +99,7 @@ class TvIosNativeVideoController {
     _playingCtrl.close();
     _pipCtrl.close();
     _errorCtrl.close();
+    _audioOnlyFallbackCtrl.close();
   }
 }
 

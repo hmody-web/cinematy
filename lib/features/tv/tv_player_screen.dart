@@ -53,6 +53,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
   StreamSubscription<bool>? _iosPlayingSub;
   StreamSubscription<bool>? _iosPipSub;
   StreamSubscription<String?>? _iosErrorSub;
+  StreamSubscription<void>? _iosAudioOnlySub;
 
   late TvChannel _current;
   bool _buffering = true;
@@ -160,6 +161,11 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
             _streamError = msg;
             if (msg != null) _buffering = false;
           });
+        }
+      });
+      _iosAudioOnlySub = _iosController.audioOnlyFallbackStream.listen((_) {
+        if (mounted && _useIosNativeVlcPlayer) {
+          unawaited(_toggleIosPlayerEngine());
         }
       });
     }
@@ -520,6 +526,7 @@ class _TvPlayerScreenState extends State<TvPlayerScreen>
     _iosPlayingSub?.cancel();
     _iosPipSub?.cancel();
     _iosErrorSub?.cancel();
+    _iosAudioOnlySub?.cancel();
     _controlsTimer?.cancel();
     _searchController.dispose();
     _restoreImageCacheLimits();

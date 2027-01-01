@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import Flutter
+import MediaPlayer
 import UIKit
 
 @main
@@ -61,33 +62,47 @@ private final class CinematyTvPlayerFactory: NSObject, FlutterPlatformViewFactor
   }
 }
 
+/// Uses AVPlayerLayer directly as the view's backing CALayer (Apple's
+/// recommended setup for reliable AVPictureInPictureController eligibility).
 private final class CinematyAvContainerView: UIView {
-  let playerLayer = AVPlayerLayer()
+  override class var layerClass: AnyClass {
+    AVPlayerLayer.self
+  }
+
+  var playerLayer: AVPlayerLayer {
+    layer as! AVPlayerLayer
+  }
+
+  var onAttachedToWindow: (() -> Void)?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
     backgroundColor = .black
     clipsToBounds = true
     playerLayer.videoGravity = .resizeAspect
-    layer.addSublayer(playerLayer)
   }
 
   required init?(coder: NSCoder) {
     fatalError("init(coder:) has not been implemented")
   }
 
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window != nil {
+      onAttachedToWindow?()
+    }
+  }
+
   override func layoutSubviews() {
     super.layoutSubviews()
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    playerLayer.frame = bounds
-    CATransaction.commit()
+    if window != nil && bounds.width > 1 && bounds.height > 1 {
+      onAttachedToWindow?()
+    }
   }
 }
 
-/// Native iOS AVPlayer + AVPictureInPictureController backed by Cinematy's
-/// local loopback HLS proxy (127.0.0.1). Provides hardware-accelerated playback
-/// and true automatic iOS Picture-in-Picture when leaving the app.
+/// Native iOS AVPlayer + AVPictureInPictureController + MPNowPlayingInfoCenter
+/// backed by Cinematy's local loopback HLS proxy (127.0.0.1).
 private final class CinematyAvPlayerView: NSObject,
   FlutterPlatformView,
   AVPictureInPictureControllerDelegate
@@ -98,10 +113,16 @@ private final class CinematyAvPlayerView: NSObject,
   private var channel: FlutterMethodChannel?
 
   private var timeControlObs: NSKeyValueObservation?
+  private var pipPossibleObs: NSKeyValueObservation?
   private var itemStatusObs: NSKeyValueObservation?
   private var bufferEmptyObs: NSKeyValueObservation?
   private var keepUpObs: NSKeyValueObservation?
   private var failedToEndObs: NSObjectProtocol?
+  private var didEnterBgObs: NSObjectProtocol?
+  private var willEnterFgObs: NSObjectProtocol?
+
+  private var isPiPActive = false
+  private var detachedForBackgroundAudio = false
 
   init(
     frame: CGRect,
@@ -117,9 +138,18 @@ private final class CinematyAvPlayerView: NSObject,
     container.playerLayer.player = player
     player.automaticallyWaitsToMinimizeStalling = true
     player.allowsExternalPlayback = true
+    player.preventsDisplaySleepDuringVideoPlayback = true
+    if #available(iOS 15.0, *) {
+      player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+    }
 
-    setupPictureInPicture()
+    container.onAttachedToWindow = { [weak self] in
+      self?.ensurePictureInPictureConfigured()
+    }
+
     setupPlayerObservers()
+    setupLifecycleObservers()
+    setupRemoteCommands()
 
     let methodChannel = FlutterMethodChannel(
       name: "cinematy/tv_native_player/\(viewId)",
@@ -151,12 +181,7 @@ private final class CinematyAvPlayerView: NSObject,
         self.player.pause()
         result(nil)
       case "startPiP":
-        DispatchQueue.main.async { [weak self] in
-          guard let self, let pip = self.pipController else { return }
-          if !pip.isPictureInPictureActive {
-            pip.startPictureInPicture()
-          }
-        }
+        self.requestStartPiP()
         result(nil)
       case "stopPiP":
         DispatchQueue.main.async { [weak self] in
@@ -182,6 +207,10 @@ private final class CinematyAvPlayerView: NSObject,
   deinit {
     clearItemObservers()
     timeControlObs?.invalidate()
+    pipPossibleObs?.invalidate()
+    if let obs = didEnterBgObs { NotificationCenter.default.removeObserver(obs) }
+    if let obs = willEnterFgObs { NotificationCenter.default.removeObserver(obs) }
+    clearRemoteCommands()
     channel?.setMethodCallHandler(nil)
     if pipController?.isPictureInPictureActive == true {
       pipController?.stopPictureInPicture()
@@ -204,18 +233,119 @@ private final class CinematyAvPlayerView: NSObject,
     } catch {}
   }
 
-  private func setupPictureInPicture() {
-    guard AVPictureInPictureController.isPictureInPictureSupported(),
-          let controller = AVPictureInPictureController(playerLayer: container.playerLayer)
+  private func ensurePictureInPictureConfigured() {
+    guard pipController == nil,
+          AVPictureInPictureController.isPictureInPictureSupported()
     else { return }
-    controller.delegate = self
+
+    activateAudioSession()
+
+    let controller: AVPictureInPictureController?
+    if #available(iOS 15.0, *) {
+      let source = AVPictureInPictureController.ContentSource(playerLayer: container.playerLayer)
+      controller = AVPictureInPictureController(contentSource: source)
+    } else {
+      controller = AVPictureInPictureController(playerLayer: container.playerLayer)
+    }
+
+    guard let pip = controller else { return }
+    pip.delegate = self
     if #available(iOS 14.2, *) {
-      controller.canStartPictureInPictureAutomaticallyFromInline = true
+      pip.canStartPictureInPictureAutomaticallyFromInline = true
     }
     if #available(iOS 15.0, *) {
-      controller.requiresLinearPlayback = true
+      pip.requiresLinearPlayback = true
     }
-    pipController = controller
+    pipPossibleObs = pip.observe(\.isPictureInPicturePossible, options: [.new]) { _, _ in
+      // Keeping an active KVO observer on isPictureInPicturePossible ensures
+      // AVKit maintains readiness for automatic inline PiP transitions.
+    }
+    pipController = pip
+  }
+
+  private func requestStartPiP() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.activateAudioSession()
+      self.ensurePictureInPictureConfigured()
+      guard let pip = self.pipController else {
+        self.emit("error", "النافذة العائمة غير مدعومة على هذا الجهاز.")
+        return
+      }
+      if pip.isPictureInPictureActive {
+        return
+      }
+      if pip.isPictureInPicturePossible {
+        pip.startPictureInPicture()
+      } else {
+        // Retry briefly once video frames finish decoding into AVPlayerLayer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+          guard let self, let retryPip = self.pipController else { return }
+          if retryPip.isPictureInPicturePossible && !retryPip.isPictureInPictureActive {
+            retryPip.startPictureInPicture()
+          }
+        }
+      }
+    }
+  }
+
+  private func setupLifecycleObservers() {
+    didEnterBgObs = NotificationCenter.default.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      self.activateAudioSession()
+      // If PiP is NOT active (e.g. screen locked), detach AVPlayerLayer so iOS
+      // keeps live audio playing smoothly in the background instead of pausing.
+      if !self.isPiPActive && self.player.rate > 0 {
+        self.detachedForBackgroundAudio = true
+        self.container.playerLayer.player = nil
+      }
+    }
+
+    willEnterFgObs = NotificationCenter.default.addObserver(
+      forName: UIApplication.willEnterForegroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      if self.detachedForBackgroundAudio {
+        self.detachedForBackgroundAudio = false
+        self.container.playerLayer.player = self.player
+      }
+    }
+  }
+
+  private func setupRemoteCommands() {
+    let center = MPRemoteCommandCenter.shared()
+    center.playCommand.isEnabled = true
+    center.pauseCommand.isEnabled = true
+    center.playCommand.addTarget { [weak self] _ in
+      self?.activateAudioSession()
+      self?.player.play()
+      return .success
+    }
+    center.pauseCommand.addTarget { [weak self] _ in
+      self?.player.pause()
+      return .success
+    }
+  }
+
+  private func clearRemoteCommands() {
+    let center = MPRemoteCommandCenter.shared()
+    center.playCommand.removeTarget(nil)
+    center.pauseCommand.removeTarget(nil)
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+  }
+
+  private func updateNowPlaying(isPlaying: Bool) {
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+      MPMediaItemPropertyTitle: "Cinematy Live TV",
+      MPNowPlayingInfoPropertyIsLiveStream: true,
+      MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+    ]
   }
 
   private func setupPlayerObservers() {
@@ -223,12 +353,15 @@ private final class CinematyAvPlayerView: NSObject,
       guard let self else { return }
       switch player.timeControlStatus {
       case .playing:
+        self.ensurePictureInPictureConfigured()
+        self.updateNowPlaying(isPlaying: true)
         self.emit("buffering", false)
         self.emit("playing", true)
         self.emit("error", nil)
       case .waitingToPlayAtSpecifiedRate:
         self.emit("buffering", true)
       case .paused:
+        self.updateNowPlaying(isPlaying: false)
         self.emit("buffering", false)
         self.emit("playing", false)
       @unknown default:
@@ -268,6 +401,10 @@ private final class CinematyAvPlayerView: NSObject,
     }
 
     activateAudioSession()
+    if container.playerLayer.player == nil {
+      container.playerLayer.player = player
+    }
+    ensurePictureInPictureConfigured()
 
     let assetOptions: [String: Any] = headers.isEmpty
       ? [:]
@@ -280,6 +417,7 @@ private final class CinematyAvPlayerView: NSObject,
       guard let self else { return }
       switch observedItem.status {
       case .readyToPlay:
+        self.ensurePictureInPictureConfigured()
         self.emit("error", nil)
         if self.player.rate == 0 {
           self.player.play()
@@ -324,14 +462,25 @@ private final class CinematyAvPlayerView: NSObject,
   // MARK: - AVPictureInPictureControllerDelegate
 
   func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+    isPiPActive = true
+    detachedForBackgroundAudio = false
+    if container.playerLayer.player == nil {
+      container.playerLayer.player = player
+    }
     emit("pipChanged", true)
   }
 
   func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+    isPiPActive = true
     emit("pipChanged", true)
   }
 
+  func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
+    isPiPActive = false
+  }
+
   func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+    isPiPActive = false
     emit("pipChanged", false)
   }
 
@@ -339,6 +488,7 @@ private final class CinematyAvPlayerView: NSObject,
     _ controller: AVPictureInPictureController,
     failedToStartPictureInPictureWithError error: Error
   ) {
+    isPiPActive = false
     emit("pipChanged", false)
   }
 

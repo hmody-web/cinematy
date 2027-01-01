@@ -54,7 +54,7 @@ class DiscoverScreen extends ConsumerWidget {
               kIsWeb ? 30 : 18,
               kIsWeb ? 48 : 130,
             ),
-            cacheExtent: 1800,
+            cacheExtent: 500,
             itemCount: items.length,
             gridDelegate: kIsWeb
                 ? const SliverGridDelegateWithMaxCrossAxisExtent(
@@ -184,7 +184,7 @@ class _CategoryMosaicCardState extends ConsumerState<_CategoryMosaicCard> {
                 else if (widget.category.coverUrl.isNotEmpty)
                   CinematyNetworkImage(
                     url: widget.category.coverUrl,
-                    memCacheWidth: kIsWeb ? 900 : 560,
+                    memCacheWidth: kIsWeb ? 700 : 420,
                   )
                 else
                   const DecoratedBox(

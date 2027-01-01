@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -12,6 +14,7 @@ import '../home/home_screen.dart';
 import '../library/library_screen.dart';
 import '../search/search_screen.dart';
 import '../tv/tv_screen.dart';
+import '../tv/xtream_tv_service.dart';
 
 class CinematyShell extends ConsumerStatefulWidget {
   const CinematyShell({super.key});
@@ -46,14 +49,23 @@ class _CinematyShellState extends ConsumerState<CinematyShell> {
     _mountedScreens[idx] ??= _buildTab(idx);
   }
 
+  Timer? _tvPrewarmTimer;
+
   @override
   void initState() {
     super.initState();
     _ensureTabMounted(_index);
+    // Silently pre-warm TV channels in a background isolate 2.5s after Home
+    // settles so startup stays instant AND tapping the TV tab opens in 0ms.
+    _tvPrewarmTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (!mounted) return;
+      unawaited(XtreamTvService.prewarmInBackground());
+    });
   }
 
   @override
   void dispose() {
+    _tvPrewarmTimer?.cancel();
     _compactNavigation.dispose();
     super.dispose();
   }

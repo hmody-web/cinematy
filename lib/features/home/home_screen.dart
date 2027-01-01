@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:cinematy/core/navigation/cinematy_page_route.dart';
+import '../../core/network/image_cache.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/display_text.dart';
 import '../../data/models/download_item.dart';
@@ -37,6 +38,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   final ValueNotifier<double> _brandGlassProgress = ValueNotifier<double>(0);
   final ValueNotifier<double> _brandOpacity = ValueNotifier<double>(1);
   Timer? _sourceRefreshTimer;
+  String _lastPrefetchedFeedKey = '';
 
   @override
   void initState() {
@@ -169,6 +171,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               data.newlyAdded.isEmpty &&
               data.sections.isEmpty &&
               data.collections.isEmpty;
+          if (!isCompletelyEmpty && !kIsWeb) {
+            _prefetchHomeArtwork(data);
+          }
           if (isCompletelyEmpty) {
             return CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
@@ -206,7 +211,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             physics: const BouncingScrollPhysics(
               parent: AlwaysScrollableScrollPhysics(),
             ),
-            cacheExtent: 500,
+            cacheExtent: 950,
             slivers: [
               _topBarSliver(
                 downloads.items.length + downloads.activeItems.length,
@@ -353,6 +358,48 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         },
       ),
     );
+  }
+
+  void _prefetchHomeArtwork(HomeFeed data) {
+    final firstId = data.highlights.isNotEmpty
+        ? data.highlights.first.id
+        : (data.newlyAdded.isNotEmpty ? data.newlyAdded.first.id : '');
+    final key = '${data.highlights.length}_${data.newlyAdded.length}_${data.sections.length}_$firstId';
+    if (key == _lastPrefetchedFeedKey) return;
+    _lastPrefetchedFeedKey = key;
+
+    final urls = <String>[];
+    void addItem(MediaItem item, {bool preferBackdrop = false}) {
+      if (preferBackdrop && item.backdropUrl.trim().isNotEmpty) {
+        urls.add(item.backdropUrl.trim());
+      }
+      if (item.posterUrl.trim().isNotEmpty) {
+        urls.add(item.posterUrl.trim());
+      }
+    }
+
+    for (final item in data.highlights.take(5)) {
+      addItem(item, preferBackdrop: true);
+    }
+    for (final item in data.newlyAdded.take(10)) {
+      addItem(item);
+    }
+    for (final section in data.sections.take(3)) {
+      for (final item in section.items.take(6)) {
+        addItem(item);
+      }
+    }
+
+    final seen = <String>{};
+    for (final url in urls) {
+      if (!seen.add(url)) continue;
+      if (seen.length > 36) break;
+      unawaited(
+        CinematyImageCacheManager.instance
+            .downloadFile(url)
+            .then<void>((_) {}, onError: (_, __) {}),
+      );
+    }
   }
 
   Future<void> _refresh(WidgetRef ref) async {
